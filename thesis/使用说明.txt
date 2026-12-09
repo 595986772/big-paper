@@ -1,0 +1,11 @@
+本项目为《面向异构边缘环境的低时延任务调度方法研究》的可编辑排版稿。包含中英文摘要、五章正文、参考文献和当前正文所用的 20 张 PDF 插图。
+
+在 Overleaf 新建项目，选择“上传项目”并上传本 ZIP。在项目设置里选择 thesis.tex 为主文件，编译器选 XeLaTeX。如可选 TeX Live 年份，使用 2026。latexmkrc 会处理目录和交叉引用的多轮编译。
+
+本地可以用 TeX Live 2026 完整版，在包含 thesis.tex 的目录运行 latexmk -xelatex thesis.tex。若从完整 Git 仓库继续写作，在仓库根目录运行 python tools/thesis.py build，输出为 build/latex/thesis.pdf。运行 python tools/thesis.py pack，会从已修改的源稿生成 build/大论文_Overleaf.zip。
+
+中文及英文摘要在 data/abstract.tex，第一至第五章在 data/chap01.tex 至 data/chap05.tex，参考文献在 ref/references.tex，插图在 figures/。封面信息在 data/info.tex，当前版本尚未编入封面、致谢和声明。
+
+项目默认用 TeX Live 的 Fandol 与 TeX Gyre 字体，可在 Windows、macOS、Linux 或 Overleaf 使用。2026 年 11 月 26 日的正式 PDF 采用原模板字体。两种配置本次编译均为 94 页，开源字体的字形、行末断行和个别内容的位置有所变化。
+
+精确复现原版时，在本机安装 Times New Roman、Arial、Courier New。将本人合法持有的原模板同版本 SimSun.ttc、SimHei.ttf、KaiTi_GB2312.ttf 放在 thesis.tex 旁，将 FangSong_GB2312.ttf、LiSu.ttf、YouYuan.ttf 放在其下的 fonts/ 目录。六个文件齐全时，模板自动选用原字体。Git 工程的 pack 命令保留开源字体选项，个人字体仅用于本地排版。

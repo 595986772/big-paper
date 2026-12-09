@@ -1,0 +1,677 @@
+% !TeX root = ../thesis.tex
+
+\chapter[基于历史增强与风险感知的多 DNN 推理调度方法]{基于历史增强与风险感知的\\多 DNN 推理调度方法}
+
+\label{chap:3}
+
+\FloatBarrier
+
+\section{多 DNN 推理调度问题引入}
+
+\label{sec:3-1}
+
+本章研究异构边缘平台上的多 DNN 在线推理调度问题。不同模型的请求持续到达，其计算需求、到达强度与截止期限存在差异。各模型已预部署在所有候选设备上，每个请求由一个设备完成完整推理，请求之间不存在任务依赖。在上述条件下，调度器需要根据队列积压和设备运行状态安排请求执行，使有限资源能够及时响应不同模型的服务需求。
+
+批处理有助于提高执行效率，但组批等待会消耗请求的剩余时限\upcite{ref3}。较大的批次可能提高吞吐量，却未必适合紧迫请求；选择较小批次立即执行，也可能降低资源利用率。同时，不同设备对模型与批大小的处理能力不同，多个批次并发运行还会产生资源竞争。队列选择、设备分配、批大小和派发时机相互影响，单独调整其中一项难以充分协调执行效率与时延风险。
+
+动态环境使上述权衡进一步复杂化。请求强度与模型构成的变化会改变队列压力，并发干扰则使实际执行耗时偏离离线参考值。离线性能测量可提供执行时间参考\upcite{ref18}，但仅凭该参考值或当前队列快照，难以及时反映设备性能的变化。近期已完成批次的时延与能耗记录能够补充设备运行信息，结合请求剩余时限，可为判断候选动作是否加剧积压和超时提供依据。因此，调度需要同时感知近期执行变化与当前请求紧迫程度。
+
+针对上述问题，本章提出基于历史增强与风险感知的多 DNN 推理调度方法。通过编码近期执行反馈补充状态表示，并结合在线时延估计、队列压力和请求紧迫程度筛选候选动作，在此基础上学习联合调度策略。本章以降低截止期限违约率与端到端尾部时延为目标，同时考虑执行能耗。后续依次给出系统模型与问题定义、调度算法设计及实验结果分析。
+
+\FloatBarrier
+
+\section{系统模型与问题建模}
+
+\label{sec:3-2}
+
+本节依次定义多 DNN 在线推理调度中的设备资源、请求队列、执行开销和优化目标。以 \(k\) 表示调度决策索引，以 \(t\) 表示物理时间，相邻决策的物理时间间隔不固定。本章主要符号见表~\ref{tab:3-1}。
+
+\begin{table}[H]
+\centering
+\caption{本章主要符号说明}
+\label{tab:3-1}
+\wuhao[1.25]
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{0.90}
+\begin{tabular}{@{}>{\centering\arraybackslash}p{\dimexpr 0.28\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.53\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.19\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{符号} & \textbf{含义} & \textbf{单位或取值} \\
+\midrule
+\(\mathcal{M},\mathcal{D}\) & DNN 服务集合与执行设备集合 & - \\
+\(C_d,n_d(t_k)\) & 设备并发上限与当前运行批次数 & 批次 \\
+\(\mathcal{B}_{m,d},b\) & 允许的批大小集合与所选批大小 & \(b\in\mathcal{B}_{m,d}\) \\
+\(k\) & 调度决策索引 & 非负整数 \\
+\(t,t_k,\Delta t_k\) & 物理时间、决策时刻与转移时长 & s \\
+\(\mathcal{Q}_m(t),q_m(t)\) & 模型请求队列及其长度 & 队列；请求数 \\
+\(g_i,t_i^{arr}\) & 请求生成时刻与边缘到达时刻 & s \\
+\(\delta_m,\tau_i^{ddl},s_i(t)\) & 相对截止期限、绝对截止期限与剩余时限 & s \\
+\(\lambda_m^{gen}(t),\widehat{\lambda}_{m,k}\) & 终端请求生成强度与边缘到达率估计 & 请求/s \\
+\(\overline{T}_{m,d,b},\widehat{T}_k(a)\) & 参考与预测批次执行时延 & s \\
+\(\overline{\mu}_{m,d,b},\widehat{\mu}_k(a)\) & 参考与预测服务率 & 请求/s \\
+\(\Gamma_j(t)\) & 批次运行减速因子 & \([1,\Gamma_{\max}]\) \\
+\(\overline{E}_{m,d,b}^{base},\overline{E}^{req}(K)\) & 参考与平均单请求执行能耗 & J/请求 \\
+\(T_i^{tran},T_i^{wait},T_j^{cmp}\) & 上传、排队组批与批次计算时延 & s \\
+\(L_i,P99(\mathcal{R})\) & 请求端到端时延与评价集合的 P99 & s \\
+\(a_k\) & 队列、设备、批大小联合派发或等待动作 & \((m,d,b)\) 或 WAIT \\
+\(\mathcal{A}_k^{phy},\mathcal{A}_k^{gate}\) & 物理可行动作集合与门控动作集合 & - \\
+\(\mathbf{s}_k,\mathcal{H}_k,\mathbf{x}_k\) & 当前观测、历史记录与网络输入 & - \\
+\(H\) & 历史窗口保留的已完成批次数 & 批次 \\
+\(u_{m,k},p_{m,k}\) & 归一化队首剩余时限与队列压力 & 无量纲 \\
+\(\nu_m(\mathcal{R}),\varepsilon_m\) & 模型级违约率及其目标 & \([0,1]\) \\
+\(E_{ref},B_E^J\) & 能耗归一化参考与单请求能耗预算 & J/请求 \\
+\(\widetilde{E}_k,\widetilde{B}_E,c_k^E\) & 归一化转移能耗、单请求预算与超额成本 & 归一化量 \\
+\(R_k^{tail},C_k^{tail},\widetilde{C}_k^{tail}\) & 瞬时风险、原始与回写后的尾部成本 & 无量纲 \\
+\(\lambda_{m,e}^{SLA}\) & 模型在当前训练回合的 SLA 惩罚权重 & \([\lambda_{\min},\lambda_{\max}]\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{系统模型}
+
+\label{sec:3-2-1}
+
+系统由请求生成终端、边缘调度器和异构执行设备组成。记 DNN 服务集合为 \(\mathcal{M}\)，执行设备集合为 \(\mathcal{D}\)。调度器为每种模型维护一个先进先出（FIFO）队列，并集中决定队列选择、执行设备、批大小及派发时机。每个请求仅调用一种 DNN 服务，由所选设备完成完整推理；同一批次只包含同一模型的请求。
+
+设备 \(d\) 最多同时运行 \(C_{d}\) 个批次，模型 \(m\) 在该设备上允许采用的批大小集合为 \(\mathcal{B}_{m,d}\)。所有模型均预先加载并在每台设备上常驻。假设设备内存足以同时容纳这些模型，并支持设定的批大小和并发批次数。在这一固定部署下，调度过程不涉及模型加载、迁移、切换或缓存更新。不同设备对同一模型和批大小具有不同的执行性能，其差异由参考时延与能耗参数描述。
+
+\subsection{推理任务与队列模型}
+
+\label{sec:3-2-2}
+
+请求 \(i\) 表示为 \(\mathcal{J}_{i} = \left( g_{i},m_{i},\delta_{m_{i}} \right)\)，其中 \(g_{i}\) 为终端生成时刻，\(m_{i}\) 为模型类型，\(\delta_{m_{i}}\) 为该类型的相对截止期限。请求经过时长为 \(T_{i}^{tran}\) 的上行传输后进入边缘队列。其边缘到达时刻、绝对截止期限和时刻 \(t\) 的剩余时限分别为
+
+\begin{equation}
+\label{eq:3-1}
+t_{i}^{arr} = g_{i} + T_{i}^{tran},\tau_{i}^{ddl} = g_{i} + \delta_{m_{i}},s_{i}(t) = \tau_{i}^{ddl} - t
+\end{equation}
+
+截止期限从终端生成请求时起算，因此上传过程也会消耗剩余时限。模型 \(m\) 的请求在终端侧按照强度为 \(\lambda_{m}^{gen}(t)\) 的泊松过程生成，该强度随时间分段变化；边缘实际到达还受到上行时延变化的影响。记模型队列为 \(\mathcal{Q}_{m}(t)\)、队列长度为 \(q_{m}(t)\)，请求按到达边缘的先后顺序排列。
+
+在决策时刻 \(t_{k}\)，调度器根据已观测的请求到达、批次完成或达到等待上限的事件更新系统状态。派发动作 \(a_{k} = (m,d,b)\) 将队列 \(m\) 中最前面的 \(b\) 个请求送至设备 \(d\)；等待动作（WAIT）则使系统推进到下一可观测事件。记设备当前运行的批次数为 \(n_{d}\left( t_{k} \right)\)，物理可行动作集合为
+
+\begin{equation}
+\label{eq:3-2}
+\mathcal{A}_{k}^{phy} = \left\{ WAIT \right\} \cup \left\{ (m,d,b)|\begin{array}{r}
+m \in \mathcal{M},d \in \mathcal{D},b \in \mathcal{B}_{m,d} \\
+q_{m}\left( t_{k} \right) \geq b,n_{d}\left( t_{k} \right) < C_{d}
+\end{array} \right\}
+\end{equation}
+
+式~\eqref{eq:3-2}要求派发批大小属于设备支持范围、队列中有足够请求，且设备尚有空闲执行槽位。派发后立即更新队列和设备占用，允许在同一物理时刻继续作出调度决策。令 \(A_{m}\left( t_{k},t_{k + 1} \right)\) 表示区间 \(\left( t_{k},t_{k + 1} \right\rbrack\) 内完成上传并进入模型 \(m\) 队列的请求数，则第 \(k\) 次决策的派发量及队列更新关系为
+
+\begin{equation}
+\label{eq:3-3}
+\begin{gathered}
+D_{m,k} = \sum_{d \in \mathcal{D}}^{}{\sum_{b \in \mathcal{B}_{m,d}}^{}{b\mathds{1}\left\lbrack a_{k} = (m,d,b) \right\rbrack}} \\
+q_{m}\left( t_{k + 1} \right) = q_{m}\left( t_{k} \right) + A_{m}\left( t_{k},t_{k + 1} \right) - D_{m,k}
+\end{gathered}
+\end{equation}
+
+其中，\(\mathds{1}\lbrack \cdot \rbrack\) 为示性函数。执行 WAIT 时，各队列的派发量为零，请求继续等待，剩余时限随物理时间推进而减少。式~\eqref{eq:3-3}中的到达量统计边缘入队请求，不能直接用同一区间的终端生成数量替代。
+
+\subsection{批处理、时延与能耗模型}
+
+\label{sec:3-2-3}
+
+对于模型、设备和批大小组合 \((m,d,b)\)，离线测量给出参考批次执行时延 \({\overline{T}}_{m,d,b}\) 和参考单请求执行能耗 \({\overline{E}}_{m,d,b}^{base}\)。相应的服务特征及参考服务率为
+
+\begin{equation}
+\label{eq:3-4}
+\mathcal{P}_{m,d,b} = \left( {\overline{T}}_{m,d,b},{\overline{E}}_{m,d,b}^{base},{\overline{\mu}}_{m,d,b} \right),{\overline{\mu}}_{m,d,b} = \frac{b}{{\overline{T}}_{m,d,b}}
+\end{equation}
+
+参考时延描述该组合的基准性能，实际执行进度还受到并发干扰影响。设批次 \(j\) 包含模型 \(m_{j}\) 的 \(b_{j}\) 个请求，在设备 \(d_{j}\) 上于 \(\sigma_{j}\) 开始执行，于 \(t_{j}^{fin}\) 完成。记 \(\mathcal{C}_{j}(t)\) 为同设备上其他并发批次的集合，\(\chi_{j\ell}(t) \geq 0\) 为批次间的有效干扰强度，则减速因子和批次完成条件为
+
+\begin{equation}
+\label{eq:3-5}
+\begin{gathered}
+\Gamma_{j}(t) = \min\left\{ \Gamma_{\max},1 + \sum_{\ell \in \mathcal{C}_{j}(t)}^{}{\chi_{j\ell}(t)} \right\} \\
+\int_{\sigma_{j}}^{t_{j}^{fin}}\frac{1}{\Gamma_{j}(t){\overline{T}}_{m_{j},d_{j},b_{j}}}dt = 1
+\end{gathered}
+\end{equation}
+
+其中，\(\Gamma_{\max}\) 为环境设定的减速上限，满足 \(1 \leq \Gamma_{j}(t) \leq \Gamma_{\max}\)。积分项累计批次已完成的归一化工作量；干扰增强会减慢执行进度，并推迟完成时刻。实际计算时延为 \(T_{j}^{cmp} = t_{j}^{fin} - \sigma_{j}\)。干扰强度不直接输入调度策略。策略结合当前状态与已完成批次的执行反馈，感知设备执行性能的变化。
+
+批次执行能耗按下式估计：
+
+\begin{equation}
+\label{eq:3-6}
+{\widehat{E}}_{j} = b_{j}{\overline{E}}_{m_{j},d_{j},b_{j}}^{base}\left\lbrack 1 + \eta_{E}\left( \Gamma_{j}\left( \sigma_{j} \right) - 1 \right) \right\rbrack
+\end{equation}
+
+其中，\(\eta_{E} \geq 0\) 控制能耗对干扰的敏感程度，\(\Gamma_{j}\left( \sigma_{j} \right)\) 为派发时刻的减速因子。批次执行能耗按式~\eqref{eq:3-6}在派发时估计一次，由参考单请求能耗、批次请求数和派发时刻的减速因子确定。后续干扰变化会影响式~\eqref{eq:3-5}中的执行进度，但不重新估计该批次能耗。该值是用于调度的近似估计，而非设备总功率的连续积分；若同一时刻的多个派发动作逐次结算，估计值还可能受事件处理顺序影响。
+
+对输入数据量为 \(z_{i}\) 的请求，采用香农容量形式描述上行传输速率\upcite{ref1}，有
+
+\begin{equation}
+\label{eq:3-7}
+R_{i} = B_{i}\log_{2}\left( 1 + \frac{P_{i}h_{i}}{N_{0}B_{i} + I_{i}} \right),T_{i}^{tran} = \frac{z_{i}}{R_{i}}
+\end{equation}
+
+其中，\(B_{i}\)、\(P_{i}\)、\(h_{i}\)、\(N_{0}\) 和 \(I_{i}\) 分别为可用带宽、终端发射功率、信道功率增益、噪声功率谱密度及链路聚合干扰功率。分母 \(N_{0}B_{i} + I_{i}\) 表示噪声与干扰总功率。
+
+记 \(j(i)\) 为请求 \(i\) 所属批次。请求在边缘的排队与组批等待时延，以及从终端生成至边缘完成推理的端到端时延分别为
+
+\begin{equation}
+\label{eq:3-8}
+\begin{gathered}
+T_{i}^{wait} = \sigma_{j(i)} - t_{i}^{arr} \\
+L_{i} = t_{i}^{fin} - g_{i} = T_{i}^{tran} + T_{i}^{wait} + T_{j(i)}^{cmp}
+\end{gathered}
+\end{equation}
+
+同一批次内的请求在该批次完成时结束推理，但由于生成及到达时刻不同，其等待时延和端到端时延可以不同。等待项从进入边缘队列时开始计算，不重复包含上传时延。
+
+\subsection{优化目标与问题定义}
+
+\label{sec:3-2-4}
+
+本章从截止期限违约、尾部时延和执行能耗三个方面评价调度效果。设评价请求集合为 \(\mathcal{R}\)，其中模型 \(m\) 的请求构成子集 \(\mathcal{R}_{m} = \left\{ i \in \mathcal{R}:m_{i} = m \right\}\)。当该子集非空时，模型级违约率及策略 \(\pi\) 下的总体违约率定义为
+
+\begin{equation}
+\label{eq:3-9}
+\begin{gathered}
+\nu_{m}(\mathcal{R}) = \frac{\sum_{i \in \mathcal{R}_{m}}^{}{\mathds{1}\left\lbrack L_{i} > \delta_{m_{i}} \right\rbrack}}{\left| \mathcal{R}_{m} \right|} \\
+J_{SLA}^{\pi}(\mathcal{R}) = \frac{\sum_{i \in \mathcal{R}}^{}{\mathds{1}\left\lbrack L_{i}^{\pi} > \delta_{m_{i}} \right\rbrack}}{|\mathcal{R}|}
+\end{gathered}
+\end{equation}
+
+上标 \(\pi\) 表示策略产生的完成结果，总体违约率按模型请求数加权。评价窗口结束后，系统继续运行至 \(\mathcal{R}\) 中所有请求完成，避免遗漏未完成请求；\(P99(\mathcal{R})\) 为该集合实际端到端时延的第 99 百分位数。
+
+在前 \(K\) 次决策中，令 \({\widehat{E}}_{k}\) 为第 \(k\) 次派发对应的批次执行能耗估计，\(n_{k}\) 为派发请求数。WAIT 的两项取值均为零。当累计派发请求数大于零时，平均单请求执行能耗为
+
+\begin{equation}
+\label{eq:3-10}
+{\overline{E}}^{req}(K) = \frac{\sum_{k = 0}^{K - 1}{\widehat{E}}_{k}}{\sum_{k = 0}^{K - 1}n_{k}}
+\end{equation}
+
+这一指标只包含批次执行能耗，不包含终端通信、设备空闲与待机以及基础设施运行能耗。训练中进一步以公共能耗参考值 \(E_{ref}\) 归一化，令 \({\widetilde{E}}_{k} = {\widehat{E}}_{k}/E_{ref}\)、\({\widetilde{B}}_{E} = B_{E}^{J}/E_{ref} > 0\)，其中 \(B_{E}^{J}\) 为单请求能耗预算，单位为 J/request。单次转移与累计超额能耗成本为
+
+\begin{equation}
+\label{eq:3-11}
+\begin{gathered}
+c_{k}^{E} = \left\lbrack {\widetilde{E}}_{k} - {\widetilde{B}}_{E}n_{k} \right\rbrack_{+} \\
+J_{E}^{+}(\pi) = {\mathbb{E}}_{\pi}\left\lbrack \sum_{k = 0}^{K - 1}c_{k}^{E} \right\rbrack
+\end{gathered}
+\end{equation}
+
+其中，\(\lbrack x\rbrack_{+} = \max(x,0)\)。超额项只惩罚本次派发能耗超过“单请求预算乘以请求数”的部分，因此累计超额成本与式~\eqref{eq:3-10}的平均执行能耗是不同的量。
+
+由于 P99 是完整请求集合上的统计量，在线训练采用由当前队列、剩余时限和转移持续时间构造的尾部风险成本 \(C_{k}^{tail}\) 作为代理，其具体计算在 \ref{sec:3-3}~节给出。相应累计尾部风险与模型级期望违约率为
+
+\begin{equation}
+\label{eq:3-12}
+\begin{gathered}
+J_{tail}(\pi) = {\mathbb{E}}_{\pi}\left\lbrack \sum_{k = 0}^{K - 1}C_{k}^{tail} \right\rbrack \\
+V_{m}(\pi) = {\mathbb{E}}_{\pi}\left\lbrack \nu_{m}^{\pi}(\mathcal{R}) \right\rbrack
+\end{gathered}
+\end{equation}
+
+记 \(\Pi\) 为可接受调度策略集合，\(\varepsilon_{m}\) 为模型 \(m\) 的目标违约率。联合调度问题写为
+
+\begin{equation}
+\label{eq:3-13}
+\begin{gathered}
+\min_{\pi \in \Pi}J_{tail}(\pi) + J_{E}^{+}(\pi) \\
+s.t.V_{m}(\pi) \leq \varepsilon_{m},\forall m \in \mathcal{M} \\
+a_{k} \in \mathcal{A}_{k}^{phy},k = 0,\ldots,K - 1
+\end{gathered}
+\end{equation}
+
+式~\eqref{eq:3-13}在物理可行性和模型级 SLA 目标下，降低累计尾部风险代理与超额执行能耗，并非直接最小化实测 P99。若外部负载使目标违约率不可达，\(\varepsilon_{m}\) 仅作为风险调节参考。下一节将该部分可观测、事件驱动调度过程建模为半马尔可夫决策过程，并介绍学习策略。
+
+\FloatBarrier
+
+\section{HERA 算法设计}
+
+\label{sec:3-3}
+
+HERA 通过历史增强表示感知近期执行变化，以风险门控筛选候选动作，再由策略联合选择队列、设备和批大小，或继续等待。历史编码用于网络状态表示，在线时延估计用于门控判断，两者分别利用已完成批次的反馈。整体框架如图~\ref{fig:3-1}所示。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.70\textheight,keepaspectratio]{figures/fig3-1.pdf}
+\caption{HERA 在线调度与闭环反馈框架}
+\label{fig:3-1}
+\end{figure}
+\FloatBarrier
+
+\subsection{状态表示与历史增强}
+
+\label{sec:3-3-1}
+
+调度由请求到达、批次完成及等待上限事件触发，采用半马尔可夫决策过程描述不等时长的在线交互\upcite{ref33}。调度器将当前状态 \(\mathbf{s}_{k}\) 与近期已完成批次的执行反馈 \(\mathcal{H}_{k}\) 共同作为网络输入 \(\mathbf{x}_{k} = \left( \mathbf{s}_{k},\mathcal{H}_{k} \right)\)。历史反馈用于表征近期设备执行性能的变化。
+
+派发立即更新队列与设备占用，WAIT 推进至下一可观测事件；转移时长 \({\Delta t}_{k} = t_{k + 1} - t_{k}\) 在连续派发时可为零。队首紧迫程度、动作局部状态与 Gate 均使用第~\ref{sec:3-2-2}~节定义的剩余时限。
+
+\label{sec:3-3-2}
+
+历史窗口保留最近 \(H=16\) 个已完成批次的模型类型、执行设备、批大小、执行时延和执行能耗，并按反馈顺序输入 GRU\upcite{ref34}。演员网络与两个在线评论家分别配置独立的历史编码器，生成各自的历史增强表示：
+
+\begin{equation}
+\label{eq:3-14}
+\mathbf{h}_{k}^{\ell} = {GRU}_{\omega_{\ell}}\left( \mathcal{H}_{k} \right),\mathbf{c}_{k}^{\ell} = \left\lbrack \mathbf{s}_{k},\mathbf{h}_{k}^{\ell} \right\rbrack
+\end{equation}
+
+其中，\(\ell \in \left\{ \pi,Q_{1},Q_{2} \right\}\) 标识演员或评论家，\(\omega_{\ell}\) 为对应编码器参数。各编码器结构相同、参数独立，其输出与当前观测拼接后送入相应网络。
+
+动作特征 \(\mathbf{\varphi}(a)\) 包括 WAIT 标志、模型与设备独热编码、批大小的对数及线性特征和参考服务特征，连续特征预先归一化。派发动作的 WAIT 标志为零；WAIT 仅该标志为一，其余特征为零。演员网络分别编码历史增强上下文与动作特征。上下文分支为每个候选动作输出一个基础分数，动作条件分支结合上下文与动作特征计算修正量，二者相加得到动作分数 \(z_{\theta}\left( \mathbf{x}_{k},a \right)\)。门控集合 \(\mathcal{A}_{k}^{gate}\) 是物理可行集合的子集，掩码后的策略为
+
+\begin{equation}
+\label{eq:3-15}
+\pi_{\theta}\left( a|\mathbf{x}_{k} \right) = \frac{\exp\left( z_{\theta}\left( \mathbf{x}_{k},a \right) \right)}{\sum_{a' \in \mathcal{A}_{k}^{gate}}^{}{\exp\left( z_{\theta}\left( \mathbf{x}_{k},a' \right) \right)}},a \in \mathcal{A}_{k}^{gate}
+\end{equation}
+
+集合外动作概率为零；训练时按策略采样，评价与部署时选择概率最大的动作。两个评论家分别输入各自的历史增强表示、动作特征及动作局部状态，输出 \(Q_{\psi_{j}}\left( \mathbf{x}_{k},a \right)\)。局部状态包括对应队列、队首剩余时限以及目标设备占用和并发状态。两网络结构相同、参数独立，训练目标采用二者较小的价值估计\upcite{ref35}。
+
+\subsection{时延估计与风险门控}
+
+\label{sec:3-3-3}
+
+Gate 所需的到达率来自边缘入口的实际入队记录。设第 \(\ell\) 个观测窗口内，模型 \(m\) 的入队请求数为 \(A_{m,\ell}^{obs}\)，窗口时长为 \(w_{\ell}\)，则采用指数加权移动平均更新到达率：
+
+\begin{equation}
+\label{eq:3-16}
+{\widehat{\lambda}}_{m}^{(\ell)} = \alpha_{\lambda}\frac{A_{m,\ell}^{obs}}{w_{\ell}} + \left( 1 - \alpha_{\lambda} \right){\widehat{\lambda}}_{m}^{(\ell - 1)}
+\end{equation}
+
+其中，\(0 < \alpha_{\lambda} \leq 1\) 为平滑系数。决策时使用最近一次窗口更新所得的 \({\widehat{\lambda}}_{m,k}\)，不以终端生成强度替代边缘实际到达率。对于动作 \(a = (m,d,b)\)，以模型—设备对的在线修正因子 \({\widehat{\rho}}_{m,d,k}\) 校准参考批次时延：
+
+\begin{equation}
+\label{eq:3-17}
+{\widehat{T}}_{k}(a) = {\overline{T}}_{m,d,b}{\widehat{\rho}}_{m,d,k}
+\end{equation}
+
+修正因子由实测与参考时延之比的指数加权移动平均及历史波动形成保守估计，缺少反馈时采用固定保守初值。每个新完成批次仅更新一次，所得估计用于后续门控。
+
+令 \(\mathcal{M}_{k}^{+}\) 为当前非空队列集合，\(i_{m}\) 为模型 \(m\) 的队首请求，\(\mathcal{A}_{k,m}^{phy}\) 为该模型的物理可行派发集合。归一化剩余时限、预测服务率及队列压力定义为
+
+\begin{equation}
+\label{eq:3-18}
+\begin{gathered}
+u_{m,k} = \frac{s_{i_{m}}\left( t_{k} \right)}{\delta_{m}},{\widehat{\mu}}_{k}(a) = \frac{b}{{\widehat{T}}_{k}(a)} \\
+{\widehat{\mu}}_{m,k} = \max_{a \in \mathcal{A}_{k,m}^{phy}}{\widehat{\mu}}_{k}(a) \\
+p_{m,k} = \frac{q_{m}\left( t_{k} \right) + {\widehat{\lambda}}_{m,k}\delta_{m}}{\max\left\{ {\widehat{\mu}}_{m,k}\delta_{m},1 \right\}}
+\end{gathered}
+\end{equation}
+
+无可行派发动作时，\({\widehat{\mu}}_{m,k}\) 取零。\(u_{m,k}\) 越小表示队首越紧迫，\(p_{m,k}\) 衡量当前积压与短期到达需求相对于可行处理能力的大小。门控还逐一比较批内请求的截止期限与预测完成时刻，以预计按时完成的请求数除以预测执行时延，得到预测按时服务率。
+
+Gate 先处理最紧迫队列，无紧迫队列时再处理压力最大的队列。对选中的紧迫模型 \(m^{*}\)，优先保留满足下式、为队首预留相对截止期限 5\% 裕量的动作：
+
+\begin{equation}
+\label{eq:3-19}
+a \in \mathcal{A}_{k,m^{*}}^{phy},{\widehat{T}}_{k}(a) \leq s_{i_{m^{*}}}\left( t_{k} \right) - 0.05\delta_{m^{*}}
+\end{equation}
+
+如图~\ref{fig:hera-gate-example}所示，队首请求的剩余时限为 30 ms，预留 5 ms 裕量后，仅动作 \(a_1\) 和 \(a_3\) 的预测执行时延满足式~\eqref{eq:3-19}，进入后续策略选择。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig3-hera-gate-example.pdf}
+\caption{紧迫队列下的 HERA 风险门控动作筛选示例}
+\label{fig:hera-gate-example}
+\end{figure}
+
+若无动作满足该条件，则依次依据预测按时服务率和总服务率筛选，以兼顾按时完成与积压处理。具体触发阈值、回退条件及保留比例统一列于算法~\ref{alg:3-1}。门控生效时仅保留选中模型的派发动作并排除 WAIT；未触发或选中模型无法派发时保留原物理集合。门控依赖在线估计，不构成硬性截止期限保证。
+
+\begin{algorithm}[htbp]
+\caption{风险门控动作筛选}
+\label{alg:3-1}
+\wuhao[1.3]
+\noindent 输入：当前观测、边缘到达率估计、候选执行时延预测及物理可行动作集合 \(\mathcal{A}_{k}^{phy}\)。\par
+\noindent 输出：门控后的动作集合 \(\mathcal{A}_{k}^{gate}\)。
+\begin{enumerate}[leftmargin=2em,label=\arabic*.,itemsep=0.2em,topsep=0.3em]
+\item 求非空队列集合 \(\mathcal{M}_{k}^{+}\)；若其为空，返回 \(\mathcal{A}_{k}^{phy}\)。
+\item 对每个 \(m\in\mathcal{M}_{k}^{+}\)，按式~\eqref{eq:3-18}计算紧迫程度、预测服务率和队列压力，并计算预测按时服务率；无可行派发时，两种最佳服务率均取零。
+\item 若 \(\min_{m\in\mathcal{M}_{k}^{+}}u_{m,k}\leq 0.35\)，取 \(m^{*}=\arg\min_{m\in\mathcal{M}_{k}^{+}}u_{m,k}\)。
+\item \hspace*{1em}若存在满足式~\eqref{eq:3-19}的动作，保留全部此类动作。
+\item \hspace*{1em}否则若该模型最佳预测按时服务率大于零，保留 \(\mathcal{A}_{k,m^{*}}^{phy}\) 中预测按时服务率不低于该最佳值 90\% 的动作。
+\item \hspace*{1em}否则保留 \(a\in\mathcal{A}_{k,m^{*}}^{phy}\) 中满足 \(\widehat{\mu}_{k}(a)\geq 0.90\widehat{\mu}_{m^{*},k}\) 的动作；结束内层判断。
+\item 否则若 \(\max_{m\in\mathcal{M}_{k}^{+}}p_{m,k}\geq 0.50\)，取 \(m^{*}=\arg\max_{m\in\mathcal{M}_{k}^{+}}p_{m,k}\)，保留 \(a\in\mathcal{A}_{k,m^{*}}^{phy}\) 中满足 \(\widehat{\mu}_{k}(a)\geq 0.80\widehat{\mu}_{m^{*},k}\) 的动作。
+\item 若两分支均未触发，或所选模型无可行派发动作，令 \(\mathcal{A}_{k}^{gate}=\mathcal{A}_{k}^{phy}\)。
+\item 返回 \(\mathcal{A}_{k}^{gate}\)。
+\end{enumerate}
+\end{algorithm}
+\FloatBarrier
+
+\subsection{在线决策与策略训练}
+
+\label{sec:3-3-4}
+
+\noindent\textbf{（1）在线决策。}调度器更新观测与边缘到达率，构建物理可行集合并预测执行时延，经 Gate 筛选后由演员选择动作。执行后记录转移，利用新完成批次更新历史窗口和时延估计器。参数固定后，在线决策由演员网络及其历史编码器、在线估计器和风险门控共同完成，评论家仅用于训练。训练流程见算法~\ref{alg:3-2}。
+
+\noindent\textbf{（2）策略训练。}训练采用离散 SAC\upcite{ref35,ref36}，以下给出尾部风险奖励、物理时间折扣及参数更新。
+
+长期排队与资源阻塞会增加尾部时延风险\upcite{ref4}。为给每次转移提供反馈，HERA 将队列压力与归一化剩余时限结合，定义瞬时风险及原始尾部成本：
+
+\begin{equation}
+\label{eq:3-20}
+\begin{gathered}
+R_{k}^{tail} = \min\left\{ R_{\max},\sum_{m \in \mathcal{M}_{k}^{+}}^{}{p_{m,k}\left\lbrack \zeta - u_{m,k} \right\rbrack_{+}^{\xi}} \right\} \\
+C_{k}^{tail} = \frac{{\Delta t}_{k}}{2\delta_{ref}}\left( R_{k}^{tail} + R_{k + 1}^{tail} \right)
+\end{gathered}
+\end{equation}
+
+其中，\(\zeta\)、\(\xi\) 和 \(R_{\max}\) 分别控制风险激活、增长程度和上界，时间参考 \(\delta_{ref}\) 为 41.61 ms。前后状态各自按非空队列计算风险，两端均值按转移时长累计；零时长转移的原始尾部成本为零。该成本是训练代理，P99 仍由实际端到端时延统计。
+
+为将持续阻塞的影响关联到先前派发，原始尾部成本的一半保留在当前转移，另一半平均分给该转移期间处于执行状态的各个不同批次，并追溯至各自派发转移；没有活跃批次时，全部成本留在当前转移。回合结束后统一回写，形成用于后续回放的 \({\widetilde{C}}_{k}^{tail}\)。
+
+参照式~\eqref{eq:3-13}，将尾部成本、请求计数形式的 SLA 偏差与超额能耗组成第 \(e\) 回合的训练奖励：
+
+\begin{equation}
+\label{eq:3-21}
+r_{k} = - \kappa\left\lbrack {\widetilde{C}}_{k}^{tail} + \sum_{m \in \mathcal{M}}^{}{\lambda_{m,e}^{SLA}\left( v_{m,k} - \varepsilon_{m}n_{m,k} \right)} + c_{k}^{E} \right\rbrack
+\end{equation}
+
+其中，\(\kappa\) 为奖励缩放系数，\(v_{m,k}\) 和 \(n_{m,k}\) 分别为新检测到的违约请求数与本次派发请求数，\(c_{k}^{E}\) 见式~\eqref{eq:3-11}。能耗在派发时计入，违约在检测到超时时记录。各模型 SLA 权重在回合内固定，回合结束后按观测违约率 \(V_{m,e}\) 更新：
+
+\begin{equation}
+\label{eq:3-22}
+\lambda_{m,e + 1}^{SLA} \leftarrow \min\left\{ \lambda_{\max},\max\left\lbrack \lambda_{\min},\lambda_{m,e}^{SLA} + \eta_{\lambda}\left( V_{m,e} - \varepsilon_{m} \right) \right\rbrack \right\}
+\end{equation}
+
+其中，\(\eta_{\lambda}\) 为更新步长，\(\lambda_{\min}\) 与 \(\lambda_{\max}\) 限定权重范围。违约率高于目标时提高惩罚权重，低于目标时降低。上述设计受拉格朗日惩罚思想启发，结合成本追溯、时间折扣与最大熵更新后，与原约束问题不严格等价，不提供可行性或全局最优保证。
+
+经验聚合在累计时长达到 \(W\)、决策数达到 \(N_{\max}\) 或回合终止时停止。设从第 \(k\) 次转移起聚合 \(N_{k}\) 步，累计时长为 \({\Delta T}_{k}^{\left( N_{k} \right)} = \sum_{i = 0}^{N_{k} - 1}{\Delta t}_{k + i}\)，则多步回报及终点折扣为
+
+\begin{equation}
+\label{eq:3-23}
+\begin{gathered}
+R_{k}^{\left( N_{k} \right)} = \sum_{i = 0}^{N_{k} - 1}{\exp\left( - \beta\sum_{h = 0}^{i - 1}{\Delta t}_{k + h} \right)r_{k + i}} \\
+{\overline{\gamma}}_{k}^{\left( N_{k} \right)} = \exp\left( - \beta{\Delta T}_{k}^{\left( N_{k} \right)} \right)\left( 1 - d_{k + N_{k} - 1} \right)
+\end{gathered}
+\end{equation}
+
+其中，\(\beta\) 为连续时间折扣率，\(d_{k + N_{k} - 1}\) 为终止标志。内层空和取零；同一物理时刻的连续派发保留在经验序列中，但不会额外产生时间折扣。记聚合终点为 \(k' = k + N_{k}\)，由目标评论家构造软状态价值与回归目标：
+
+\begin{equation}
+\label{eq:3-24}
+\begin{gathered}
+{\overline{V}}_{k'} = \sum_{a' \in \mathcal{A}_{k'}^{gate}}^{}{\pi_{\theta}\left( a'|\mathbf{x}_{k'} \right)\left\lbrack \min_{j \in \left\{ 1,2 \right\}}Q_{{\overline{\psi}}_{j}}\left( \mathbf{x}_{k'},a' \right) - \alpha\ln\pi_{\theta}\left( a'|\mathbf{x}_{k'} \right) \right\rbrack} \\
+y_{k} = R_{k}^{\left( N_{k} \right)} + {\overline{\gamma}}_{k}^{\left( N_{k} \right)}{\overline{V}}_{k'}
+\end{gathered}
+\end{equation}
+
+目标网络参数记为 \({\overline{\psi}}_{j}\)，\(\alpha\) 为熵温度。评论家对回放样本最小化预测值 \(Q_{\psi_{j}}\left( \mathbf{x}_{k},a_{k} \right)\) 与 \(y_{k}\) 的均方误差，并在两个评论家间取平均，目标值不参与反向传播。终止转移的终点折扣为零，不再引入后续价值。演员的损失函数为
+
+\begin{equation}
+\label{eq:3-25}
+\mathcal{L}_{\pi}\left( \mathbf{x}_{k} \right) = \sum_{a \in \mathcal{A}_{k}^{gate}}^{}{\pi_{\theta}\left( a|\mathbf{x}_{k} \right)\left\lbrack \alpha\ln\pi_{\theta}\left( a|\mathbf{x}_{k} \right) - \min_{j \in \left\{ 1,2 \right\}}Q_{\psi_{j}}\left( \mathbf{x}_{k},a \right) \right\rbrack}
+\end{equation}
+
+评论家使用场景均衡、按队列压力和尾部风险分层的小批量，演员独立采样场景均衡小批量。回放保留原始历史窗口，由当前网络重新编码，并以当前 SLA 权重重构奖励和多步目标。每次更新同时调整熵温度，以 \({\overline{\psi}}_{j} \leftarrow (1 - \tau){\overline{\psi}}_{j} + \tau\psi_{j}\) 软更新目标评论家及其历史编码器，其中 \(0 < \tau < 1\)。算法~\ref{alg:3-2}将上述操作归纳为交互、经验记录和训练更新三个环节。
+
+\begin{algorithm}[htbp]
+\caption{HERA 训练流程}
+\label{alg:3-2}
+\wuhao[1.3]
+\noindent 输入：物理可行动作集合 \(\mathcal{A}_{k}^{phy}\)、算法~\ref{alg:3-1} 的门控规则、归一化能耗预算 \(\widetilde{B}_{E}\)、各模型 SLA 目标 \(\{\varepsilon_m\}_{m\in\mathcal{M}}\)、聚合时窗 \(W\)、最大聚合步数 \(N_{\max}\) 和连续时间折扣率 \(\beta\)。\par
+\noindent 输出：训练后的策略 \(\pi_{\theta}\) 及演员历史编码器。
+\begin{enumerate}[leftmargin=2em,label=\arabic*.,itemsep=0.2em,parsep=0pt,partopsep=0pt,topsep=0.3em]
+\item 初始化演员、双评论家及目标评论家、各自独立的历史编码器、熵温度 \(\alpha\)、经验回放池 \(\mathcal{B}_{rep}\) 和 SLA 权重。
+\item 对每个回合，重置环境、历史窗口、在线估计器、N 步缓存及尾部成本记录；回合内重复步骤 3～9。
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{获取观测，更新边缘到达率估计与历史表示；构建物理可行集合并预测候选执行时延。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{调用算法~\ref{alg:3-1}，按式~\eqref{eq:3-15}在门控集合内采样并执行动作。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{记录下一观测、转移时长、终止标志和奖励分量；仅以新完成批次更新历史窗口与时延估计器。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{记录尾部成本及追溯关系，将转移加入 N 步缓存；保留零时长转移，达到聚合时窗、步数上限或回合终止时存入回放池。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{达到训练更新时机时，执行步骤 8～9。}
+\item \hspace*{2em}\parbox[t]{\dimexpr\linewidth-2em\relax}{按本节采样规则抽取评论家小批量，以当前 SLA 权重重构奖励，按式~\eqref{eq:3-23}和式~\eqref{eq:3-24}更新双评论家。}
+\item \hspace*{2em}\parbox[t]{\dimexpr\linewidth-2em\relax}{独立抽取演员小批量，按式~\eqref{eq:3-25}更新演员，同时调整熵温度并软更新目标评论家及其历史编码器。}
+\item 回合结束后补存剩余转移，回写追溯尾部成本，并按式~\eqref{eq:3-22}更新 SLA 权重；继续下一回合。
+\item 返回策略 \(\pi_{\theta}\) 及演员历史编码器。
+\end{enumerate}
+\end{algorithm}
+\FloatBarrier
+
+\subsection{复杂度分析}
+
+\label{sec:3-3-5}
+
+以下按显式枚举候选动作、逐请求检查预测截止期限的实现方式分析运算量。设完整动作数 \(A = 1 + \sum_{m \in \mathcal{M}}^{}{\sum_{d \in \mathcal{D}}^{}\left| \mathcal{B}_{m,d} \right|}\)，最大批大小为 \(b_{\max}\)，历史特征维度与 GRU 隐藏维度分别为 \(f\) 和 \(h\)。对长度为 \(H\) 的窗口进行编码，运算量为 \(O\left( Hh(f + h) \right)\)。给定队列摘要与设备状态后，门控遍历候选动作及其批内请求，开销上界为 \(O\left( Ab_{\max} \right)\)。
+
+令 \(C_{ctx}\) 为上下文 MLP 的运算量，\(C_{a}\) 为单动作特征编码与评分的运算量，将掩码和概率归一化的线性开销并入动作项，则单次在线决策的时间复杂度上界为
+
+\begin{equation}
+\label{eq:3-26}
+T_{online} = O\left( Hh(f + h) + C_{ctx} + A\left( C_{a} + b_{\max} \right) \right)
+\end{equation}
+
+其余维度与单动作评分开销固定时，上界关于动作数为线性，历史缓存占用为 \(O(Hf)\)。训练另需双评论家、目标网络的前向计算、在线网络的反向更新和多步奖励重构。设小批量大小为 \(B\)，单样本网络更新开销为 \(F_{train}\)，则单次更新的复杂度为 \(O\left( B\left( F_{train} + N_{\max} \right) \right)\)。实际耗时还取决于网络配置、实现与硬件条件。
+
+\FloatBarrier
+
+\section{HERA 实验结果与分析}
+
+\label{sec:3-4}
+
+本节采用实测性能数据驱动的仿真环境，评估 HERA 在异构设备上的多 DNN 推理调度性能。实验先比较静态与动态负载下的总体表现，再分析各模型的服务差异，通过调度行为与消融实验考察历史编码和风险门控的作用，最后测试截止期限差异及请求构成变化的影响。
+
+\subsection{实验环境及参数设置}
+
+\label{sec:3-4-1}
+
+实验以 RTX 3060 GPU 和 Apple M3 为异构执行设备，利用实测时延、能耗数据与参数化并发干扰模型构建仿真环境，两类设备的并发上限分别为 2 个和 1 个批次。推理任务选用 MobileNetV3-Small\upcite{ref40}、EfficientNet-B0\upcite{ref41} 和 ResNet50\upcite{ref42}，均采用 ImageNet\upcite{ref43} 预训练权重，输入尺寸为 3×224×224。三个模型均预部署于两类设备，不计模型加载、迁移和切换开销。实验考察请求调度，不涉及模型压缩或推理精度调整。
+
+主实验中，三类请求各占三分之一，终端按泊松过程生成请求。负载水平 \(\rho\) 为平均请求生成速率与参考服务速率之比，后者依据模型请求比例及各模型在不同设备上的峰值吞吐量计算。因此，\(\rho\) 表示基于性能测量的相对负载，实际资源压力还会受到并发干扰影响。每个请求携带 50～100 KB 压缩图像，上行带宽为 20 MHz，等效频谱效率在 2～4 bit/s/Hz 内均匀采样，对应约 5～10 MB/s 的传输速率和 5～20 ms 的上传时延；边缘侧解码并预处理图像，分类结果较小，其回传时延忽略不计。
+
+截止期限在正式测试前独立标定。在 \(\rho = 0.5\) 下，采用 5 个环境随机种子，各运行 10 s；参考调度器按设备吞吐量比例分配请求，最大批大小为 32，最大等待时间为 20 ms。将三类模型共 32 885 个已完成请求合并，得到统一的端到端时延分布，取其 P80、P90 和 P95，分别设置 MobileNetV3-Small、EfficientNet-B0 和 ResNet50 的截止期限为 35.72、41.61 和 47.77 ms。该过程不针对各对比算法分别标定，所得期限在主实验的不同算法与负载条件下保持不变。
+
+HERA 从随机初始化开始，在轻载、重载及负载突变条件下训练，测试时冻结网络参数。演员与评论家、GRU 历史编码器、动作编码器的隐藏层维度分别为 192、64 和 96；训练共 400 回合，经验回放容量为 90 000，小批量大小为 256。其余参数列于表~\ref{tab:3-2}。其中，目标 SLA 违约比例设为 0.02（2\%），用于训练中的风险调节，不表示所有测试负载下均能满足该目标。
+
+\begin{table}[htbp]
+\centering
+\caption{HERA 训练与调度参数}
+\label{tab:3-2}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.56\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.44\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{参数} & \textbf{取值} \\
+\midrule
+演员/评论家隐藏层维度 & 192 \\
+GRU / 动作编码器隐藏层维度 & 64 / 96 \\
+训练回合数 / 回放容量 / 小批量大小 & 400 / 90 000 / 256 \\
+历史窗口长度 & 16 \\
+演员与评论家学习率 & 3×10\textsuperscript{-4} \\
+连续时间折扣率 & 0.01 s\textsuperscript{-1} \\
+到达率 EWMA 平滑系数 & 0.2 \\
+尾部风险激活阈值 / 风险指数 & 0.5 / 2.0 \\
+时间归一化参考 \(\delta_{ref}\) & 41.61 ms \\
+N 步时间窗口 / 最大决策步数 & 0.05 s / 64 \\
+目标 SLA 违约比例 & 0.02 \\
+SLA 权重初值 / 取值范围 & 5.0 / [1, 30] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+设备性能测量覆盖批大小 1、2、4、8、16 和 32，使用 PyTorch eager 模式与 FP32 精度，RTX 3060 和 Apple M3 分别采用 CUDA 与 MPS 后端。每种“模型—设备—批大小”组合先预热 50 次，再完成不少于 500 次同步时延测量，测量时长在两类设备上分别不少于 8 s 和 15 s。能耗按 5 个测量块汇总，使用 nvidia-smi 与 powermetrics 每 100 ms 采样一次功率，并扣除空闲功率中位数，测量结果见表~\ref{tab:3-3}。两平台的功率采集范围不同，统一除以能耗参考值 \(E_{ref}\) 仅调整数值尺度。跨设备与策略间的能耗比较均限于所定义的净执行能耗代理，不代表统一测量边界下的整机绝对能耗或节能幅度。
+
+\begin{table}[htbp]
+\centering
+\caption{不同设备上的 DNN 实测性能}
+\label{tab:3-3}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.34\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.22\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.22\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.22\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{设备与指标} & \textbf{MobileNetV3-}\newline{} \textbf{Small} & \textbf{EfficientNet-B0} & \textbf{ResNet50} \\
+\midrule
+RTX 3060：批次时延（ms） & 4.13～5.89 & 6.16～27.23 & 4.93～59.83 \\
+净执行能耗（J/请求） & 0.0136～0.0357 & 0.0600～0.1242 & 0.1439～0.3505 \\
+峰值吞吐量（请求/s） & 5429（32） & 1175（32） & 535（32） \\
+Apple M3：批次时延（ms） & 8.37～17.76 & 12.43～108.34 & 10.34～220.13 \\
+净执行能耗（J/请求） & 0.0055～0.0430 & 0.0276～0.0783 & 0.0703～0.1202 \\
+峰值吞吐量（请求/s） & 1802（32） & 343（16） & 145（32） \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：时延与净执行能耗范围对应不同批大小；峰值吞吐量后的括号给出对应批大小。\par}
+\end{table}
+
+并发减速因子依据 RTX 3060 的共置测量设置，在批次派发或完成时，根据模型组合、批大小及资源竞争情况更新。主实验的训练和测试采用相同干扰参数：全局强度为 1.0，跨模型系数为 1.15，模型对变异系数为 0.25，每回合隐藏缩放因子在 [0.75, 1.25] 内均匀采样，最大减速倍数为 3.0。仿真中的执行能耗由实测性能数据与干扰模型共同估计。
+
+为验证并发干扰模型，在 RTX 3060 上对三类 DNN 进行了共置测量。30 种配置覆盖同模型与跨模型并发，以及批大小相同和不同的情形。每种配置重复 3 次，共进行 90 次配对测试，并在每次并发执行前后分别测量独占执行时延。各阶段至少预热 20 次，预热总时长不少于 1 s，随后测量 2 s。时延从主机提交任务起计，至 CUDA 流同步完成为止。两个并发任务分别统计，同模型且批大小相同时合并结果，共得到 51 种干扰条件。模型在开发数据上完成标定后，固定参数进行独立验证。对各次重复测量和各干扰条件等权汇总，窗口平均时延与单批时延的平均绝对百分比误差分别为 12.64\% 和 17.57\%。
+
+评价指标为端到端 SLA 违约率、P99 时延和单请求执行能耗。P99 先在每条 60 s 轨迹内计算，再对 5 个配对环境随机种子的结果取平均，不将不同种子的请求混合后计算分位数。能耗归一化参考值为 0.078 J/请求，即批大小为 1 时各模型—设备组合的单请求执行能耗中位数；归一化预算为 1.4，对应约 0.11 J/请求的执行能耗阈值。该阈值用于训练与评价尺度对齐，不是整机功率上限。
+
+\subsection{对比算法}
+
+\label{sec:3-4-2}
+
+在相同仿真环境中，将 HERA 与一种学习方法和五种启发式方法进行比较。各算法采用一致的任务、设备与物理动作约束，启发式参数在独立验证轨迹上选择后冻结。配对随机种子下的初始状态相同，但队列与设备状态随各算法的调度决策独立演化。
+
+（1）Coinf\upcite{ref44}：按原论文复现，以优势演员—评论家（A2C）选择模型和批大小，并增加设备选择以适应异构多设备环境。时延预测以本平台测得的独占执行时延为基准，随近期完成批次的执行反馈更新。调度器结合预测执行时延与请求的剩余时限，优先派发紧迫请求；批次一经派发即以非抢占方式执行。
+
+（2）固定超时批处理（FTS）：借鉴 TensorFlow Serving\upcite{ref45} 的固定超时机制，在达到目标批大小或触发超时刷新条件时派发批次。
+
+（3）自适应等待调度（AQS）：借鉴 Triton Dynamic Batcher\upcite{ref46} 的优选批大小和有界排队机制，依据队列压力与请求剩余时限调整组批等待。
+
+（4）并发批次调度（CPS）：借鉴 Ebird\upcite{ref47} 的并发多批次执行机制，在多个执行槽位中维护运行批次，并根据预测违约情况和服务能力排序候选动作。
+
+（5）最早截止期限优先（EDF）：比较各模型队首请求的绝对截止期限，优先服务截止期限最早的队列。
+
+（6）先来先服务（FCFS）：在当前可派发的模型队列中，优先选择队首请求到达最早的队列。设备可用时，立即从该队列派发满足物理约束的最大同模型批次。
+
+其中，FTS、AQS 和 CPS 是针对本章异构设备、模型队列及动作约束实现的机制级适配，并非对相应推理服务系统的完整复现。后续比较反映这些调度机制在统一实验环境中的表现。
+
+\subsection{静态负载下的性能分析}
+
+\label{sec:3-4-3}
+
+静态实验设置 8 个负载水平：0.40、0.50、0.60、0.70、0.75、0.80、0.85 和 0.90。每条轨迹内负载水平固定，请求按相应速率的泊松过程到达，实验结果如图~\ref{fig:3-2}所示。其中，P99 时延采用对数坐标，以展示高负载下不同方法的尾部差异。
+
+先在每个环境种子内对八档负载等权取平均，再对五个种子的结果取平均。HERA 的 SLA 违约率为 33.75\%，低于 FCFS 的 39.36\%，相对降幅为 14.24\%。HERA 与 FCFS 的平均 P99 时延分别为 92.68 ms 和 126.55 ms，相对降幅为 26.77\%。
+
+在 0.40 和 0.50 两档低负载下，请求到达较为稀疏，形成较大批次需要更长的等待时间，而截止期限限制了组批等待的余地。按均值和样本标准差报告，HERA 与 FCFS 的违约率分别为（3.18 ± 0.20）\% 和（3.07 ± 0.35）\%，前者比后者高 0.11 个百分点。六种基线中，Coinf 的 P99 时延最短，为（49.34 ± 0.43）ms。HERA 的 P99 时延为（46.37 ± 0.35）ms，比 Coinf 缩短 6.02\%，单请求执行能耗为（0.10601 ± 0.00022）J，比 Coinf 高 6.71\%。
+
+负载升至中等水平（0.60、0.70、0.75 和 0.80）后，队列压力增大，HERA 与 FCFS 的差距随之拉开。以两项指标均居基线首位的 FCFS 为参照，HERA 将违约率从（35.44 ± 2.56）\% 降至（27.11 ± 2.65）\%，将 P99 时延从（96.42 ± 5.80）ms 缩短至（67.13 ± 2.64）ms，相对降幅分别为 23.51\% 和 30.37\%。这一负载区间内，HERA 的单请求执行能耗为（0.10235 ± 0.00065）J，比能耗最低的 Coinf 高 2.55\%。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-2.pdf}
+\caption[静态负载下的总体性能]{静态负载下的总体性能：（a）端到端 SLA 违约率；（b）端到端 P99 时延；（c）单请求执行能耗}
+\label{fig:3-2}
+\end{figure}
+
+在 0.85 和 0.90 两档高负载下，实验仍沿用负载为 0.50 时标定的截止期限。HERA 的违约率达到（77.62 ± 3.92）\%，仍低于 FCFS 的（83.49 ± 4.24）\%。两者的 P99 时延分别为（190.07 ± 32.31）ms 和（262.97 ± 123.94）ms。与 FCFS 相比，HERA 的违约率相对降低 7.03\%，P99 时延缩短 27.72\%。在固定截止期限的压力测试中，尾部时延的相对改善更为明显。HERA 的单请求执行能耗为（0.09678 ± 0.00054）J，比这一负载区间能耗最低的 EDF 高 5.41\%。在全部八档负载上，HERA 的平均单请求执行能耗仍低于设定阈值。
+
+\subsection{动态负载下的性能分析}
+
+\label{sec:3-4-4}
+
+在 Random-switch 场景中，负载水平每隔 0.25 s 在八个给定值之间随机切换，每条 60 s 轨迹的时间平均负载为 0.75。各时段内的请求到达服从泊松过程，到达率由该时段的负载水平决定。负载切换后，调度器在处理新请求时，还需考虑上一时段积压的请求和仍在执行的批次。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-3.pdf}
+\caption[随机切换负载下的总体性能]{平均负载水平为 0.75 的随机切换负载下的总体性能：（a）端到端 SLA 违约率；（b）端到端 P99 时延；（c）单请求执行能耗}
+\label{fig:3-3}
+\end{figure}
+
+图~\ref{fig:3-3}给出了随机切换负载下的结果。HERA 的 SLA 违约率为 31.32\%，较 FCFS 的 34.33\% 相对降低 8.79\%。其 P99 时延为 95.84 ms，较 FCFS 的 119.99 ms 缩短 20.12\%。HERA 的单请求执行能耗低于设定阈值，比 Coinf 高 1.58\%。在中等静态负载和随机切换负载下，五个配对环境种子均得到一致的比较结果，即 HERA 的违约率和 P99 时延都低于 FCFS。以配对差值的均值为统计量，各项双侧精确配对置换检验均得到 \(p=0.0625\)。
+
+为考察实际调用流量起伏时的调度表现，实验采用 Azure Functions Invocation Trace 2021 的生产调用记录\upcite{zhang2021faster}构造测试负载。将预先选定的五个轨迹窗口分别缩放至 60 s，每 0.25 s 统计一次调用量，按调用量从低到高划分为四个分位组，依次映射为 0.4、0.6、0.8 和 1.0 四档负载。随后按所得负载序列重排对应的合成 DNN 请求片段，保留参考请求数和模型构成。这样得到的轨迹平均标称负载为 0.7，负载随时间的变化顺序取自实际调用记录。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-4.pdf}
+\caption[公开轨迹驱动负载下的性能]{公开轨迹驱动负载下的性能：（a）端到端 SLA 违约率；（b）端到端 P99 时延；（c）估计的单请求执行能耗。虚线表示执行能耗阈值}
+\label{fig:3-4}
+\end{figure}
+
+图~\ref{fig:3-4}给出了这组结果。HERA 与六种基线使用相同的请求轨迹和系统设置。先在每个环境种子内对五个窗口取平均，再对五个种子的结果取平均。HERA 的平均 SLA 违约率为 36.80\%，平均端到端 P99 时延为 176.29 ms，均为七种方法中的最低值。FCFS 在六种基线中这两项指标最优，HERA 较其分别降低 7.19\% 和 16.56\%。HERA 的单请求执行能耗估计值为 0.09815 J，低于设定阈值，比能耗最低的 Coinf 高 0.57\%。
+
+\subsection{不同 DNN 模型的性能分析}
+
+\label{sec:3-4-5}
+
+图~\ref{fig:3-5}按模型分别给出了违约率和 P99 时延。在静态负载和随机切换负载下，HERA 在三类 DNN 上均取得了最低的 P99 时延。对于计算需求较高的 ResNet50，HERA 还降低了超出截止期限的请求比例。与 FCFS 相比，其静态负载下的违约率由 49.74\% 降至 36.67\%，随机切换负载下由 46.41\% 降至 35.13\%，相对降幅分别为 26.27\% 和 24.32\%。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-5.pdf}
+\caption[各 DNN 模型的服务性能]{各 DNN 模型的服务性能：（a）静态负载下的端到端 SLA 违约率；（b）静态负载下的端到端 P99 时延；（c）随机切换负载下的端到端 SLA 违约率；（d）随机切换负载下的端到端 P99 时延。MobileNetV3 指 MobileNetV3-Small}
+\label{fig:3-5}
+\end{figure}
+
+另外两类模型的违约率呈现出不同的变化。对 MobileNetV3-Small，HERA 在静态负载下取得最低违约率，在随机切换负载下的违约率为 24.68\%，高于 EDF 的 22.29\%。对 EfficientNet-B0，HERA 在两种负载下的违约率分别为 36.99\% 和 34.14\%，均高于 FCFS 的 35.33\% 和 29.94\%。这组结果说明，即使时延分布的第 99 百分位有所下降，超过模型截止期限的请求比例仍可能上升。
+
+\subsection{历史编码与风险门控的机制及消融分析}
+
+\label{sec:3-4-6}
+
+首先考察风险门控随队列压力变化的响应。在一条 60 s Random-switch 轨迹上，以 0.75 s 为统计窗口记录总队列长度和 Gate 激活率。一次决策中，只要 Gate 移除至少一个物理可行动作，就记为一次激活；窗口激活率为该类决策占窗口内全部决策的比例。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-6.pdf}
+\caption[队列长度与风险门控激活率]{在 60 s 随机切换负载轨迹上，以 0.75 s 窗口统计的总队列长度和风险门控激活率}
+\label{fig:3-6}
+\end{figure}
+
+图~\ref{fig:3-6}中，总队列长度与 Gate 激活率的 Pearson 相关系数为 0.929，反映门控在该轨迹中随积压变化的响应。为比较两个模块的作用，实验分别移除历史编码、风险门控或同时移除二者。三个变体均保留能耗惩罚项，其余模块和实验设置与完整方法一致。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-7.pdf}
+\caption[历史编码与风险门控的联合消融结果]{历史编码器（History-GRU）与基于在线反馈的风险门控的联合消融结果}
+\label{fig:3-7}
+\end{figure}
+
+消融结果见图~\ref{fig:3-7}。移除 History-GRU 后，静态与动态违约率分别相对增加 2.8\% 和 10.8\%，执行能耗分别增加 13.7\% 和 12.4\%，而 P99 时延分别为完整方法的 1.04 倍和 0.99 倍，变化较小。历史编码为设备与批大小的选择提供近期执行反馈，有助于策略适应设备性能变化。移除历史编码后，门控仍依据在线修正的时延预测筛选动作，这可能解释了该变体的 P99 时延为何变化较小。
+
+移除风险门控后，演员直接从完整物理可行动作集合中选择动作，静态与动态 P99 时延分别增至完整方法的 9.89 倍和 1.78 倍，违约率和执行能耗也随之上升。同时移除两个模块时，P99 时延分别增至 23.54 倍和 26.66 倍，违约率分别相对增加 41.2\% 和 95.7\%。与单独移除模块相比，联合移除造成了更大的尾部退化，表明历史信息与风险筛选在该调度策略中具有互补作用，其中风险门控对尾部时延控制的影响更直接。
+
+\subsection{截止期限差异与请求构成变化分析}
+
+\label{sec:3-4-7}
+
+\textbf{（1）截止期限差异}\par\nopagebreak[4]
+
+为考察不同模型时限要求的影响，在保持平均截止期限不变的条件下调整模型间差异。记模型 \(m\) 的基准截止期限为 \(\delta_{m}^{0}\)，三类模型的平均截止期限为 \(\overline{\delta}\)，用差异系数 \(\gamma\) 调整各模型相对均值的偏离程度：
+
+\begin{equation}
+\label{eq:3-27}
+\delta_{m}(\gamma) = \overline{\delta} + \gamma\left( \delta_{m}^{0} - \overline{\delta} \right)
+\end{equation}
+
+实验分别取 \(\gamma \in \left\{ 0,0.5,1.0,1.5 \right\}\)，采用 60 s Random-switch 轨迹。\(\gamma = 0\) 时三类模型使用相同截止期限，\(\gamma = 1\) 恢复主实验设置，\(\gamma = 1.5\) 则扩大模型间差异；各设置的平均截止期限均约为 41.70 ms。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-8.pdf}
+\caption[模型间截止期限差异的影响]{对模型间截止期限差异的敏感性：（a）端到端 SLA 违约率；（b）端到端 P99 时延；（c）单请求执行能耗}
+\label{fig:3-8}
+\end{figure}
+
+图~\ref{fig:3-8}显示，随着截止期限差异系数从 0 增至 1.5，HERA 的平均违约率由 30.90\% 升至 33.54\%，平均 P99 时延由 79.06 ms 增至 103.10 ms。HERA 在四种设置下的这两项指标均为最低。按差异系数从小到大的顺序，违约率最低的基线依次为 FTS、Coinf、FCFS 和 Coinf，P99 时延最短的基线依次为 EDF、FCFS、FCFS 和 FCFS。与各设置下相应的最优基线相比，HERA 的违约率相对降低 5.4\%～12.8\%，P99 时延缩短 1.9\%～21.6\%。当差异系数达到 1.5 时，HERA 相较 FCFS 的 P99 时延优势收窄至 1.9\%。四种设置下，HERA 的单请求执行能耗均约为 0.099 J。
+
+\textbf{（2）请求构成变化}
+
+在 Random-switch 负载切换机制下，进一步改变 MobileNetV3-Small、EfficientNet-B0 和 ResNet50 的请求比例。在轻量模型请求占比较高的场景（Lightweight-heavy）中，请求比例为 60\%:30\%:10\%；在计算密集型模型请求占比较高的场景（Compute-heavy）中，请求比例为 10\%:30\%:60\%；构成漂移（DNN-mix drift）场景则在 60 s 内由前一比例逐渐变化为后一比例。实验结果如图~\ref{fig:3-9}所示。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig3-9.pdf}
+\caption[DNN 请求构成变化的影响]{对 DNN 请求构成的敏感性：（a）端到端 SLA 违约率；（b）端到端 P99 时延；（c）单请求执行能耗}
+\label{fig:3-9}
+\end{figure}
+
+轻量模型请求占比较高时，HERA 的违约率和 P99 时延分别为 21.89\% 和 71.35 ms，AQS 分别为 22.30\% 和 83.94 ms，P99 时延降低 15.0\%。计算密集型模型请求占比较高时，HERA 的两项指标分别为 30.88\% 和 91.18 ms，Coinf 分别为 31.65\% 和 132.18 ms，P99 时延降低 31.0\%。在构成漂移场景中，HERA 的违约率为 26.29\%，P99 时延为 84.08 ms，较 FCFS 的 31.40\% 和 118.70 ms 分别降低 16.3\% 和 29.2\%。
+
+按环境种子配对比较，在轻量模型请求占比较高时，HERA 的 P99 时延在全部 5 个种子上均低于 AQS（\(p=0.0625\)），违约率仅在其中 2 个种子上低于 AQS（\(p=0.6875\)）。在请求构成漂移场景中，HERA 的违约率与 P99 时延在全部 5 个种子上均低于 FCFS，两项比较均得到 \(p=0.0625\)。
+
+轻量模型执行时间较短，调度方法之间的差异相对有限；计算密集请求增多时，更长的执行过程可能放大排队与组批等待的影响，HERA 在计算密集型模型请求占比较高的场景及构成漂移场景中表现出更大的 P99 改善。同时，计算密集型模型请求占比较高时，各方法的执行能耗均超过阈值，HERA 的时延收益也伴随较高的执行能耗，约高于最低能耗基线 10\%。上述结果表明，请求构成同时影响调度时延与执行能耗。
+
+\FloatBarrier
+
+\section{本章小结}
+
+\label{sec:3-5}
+
+本章面向模型已预部署、请求相互独立的异构边缘推理场景，提出历史增强与风险感知调度方法 HERA。该方法将近期已完成批次的反馈与当前观测结合，通过风险门控与调度策略协调服务队列、执行设备、批大小及派发时机，综合考虑截止期限违约、尾部时延风险与执行能耗。
+
+基于实测硬件性能标定的仿真实验表明，在八种静态负载的等权汇总结果中，HERA 相对 FCFS 的总体违约率和 P99 时延分别降低 14.24\% 和 26.77\%；在 Random-switch 动态负载下，两项指标分别降低 8.79\% 和 20.12\%。按上述执行能耗代理计算，两类主实验中的平均单请求执行能耗均低于设定阈值。消融结果显示，历史编码有助于降低动态负载下的违约率与执行能耗，风险门控对抑制尾部时延增长的作用更直接。此外，利用 RTX 3060 共置实测数据验证并发时延模型，并通过 Azure 公开调用轨迹驱动的仿真实验，进一步考察动态负载下的调度性能。高负载下仍存在较高违约率，说明该方法的时延改善受可用服务能力约束。
+
+本章以模型可直接执行为前提，未涉及服务缓存配置与任务间依赖。下一章转向服务缓存受限的 DAG 应用，研究服务布局与任务执行位置的协调，以应用完成时间评价调度效果。
+
+\FloatBarrier

@@ -1,0 +1,21 @@
+﻿正文图号,图目录标题,排版采用的 PDF（仓库相对路径）,本目录中的可编辑原稿,word 目录下的章稿,章稿内的 SVG 对象（DOCX 内部路径）
+1.1,论文研究内容与章节安排,thesis/figures/fig1-1.pdf,图1.1_论文研究内容与章节安排.drawio,01_绪论.docx,word/media/image1.svg
+3.1,HERA 在线调度与闭环反馈框架,thesis/figures/fig3-1.pdf,图3.1_HERA在线调度与闭环反馈框架.drawio,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-framework-cn.svg
+3.2,紧迫队列下的 HERA 风险门控动作筛选示例,thesis/figures/fig3-hera-gate-example.pdf,图3.2_HERA风险门控动作筛选示例.drawio,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-urgent-gate.svg
+3.3,静态负载下的总体性能,thesis/figures/fig3-2.pdf,图3.3_静态负载.svg,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-01.svg
+3.4,随机切换负载下的总体性能,thesis/figures/fig3-3.pdf,图3.4_随机切换负载.svg,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-02.svg
+3.5,公开轨迹驱动负载下的性能,thesis/figures/fig3-4.pdf,图3.5_公开轨迹负载.svg,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-azure-trace.svg
+3.6,各 DNN 模型的服务性能,thesis/figures/fig3-5.pdf,图3.6_各DNN模型.svg,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-03.svg
+3.7,队列长度与风险门控激活率,thesis/figures/fig3-6.pdf,,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-04.svg
+3.8,历史编码与风险门控的联合消融结果,thesis/figures/fig3-7.pdf,,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-05.svg
+3.9,模型间截止期限差异的影响,thesis/figures/fig3-8.pdf,图3.9_截止期限差异.svg,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-06.svg
+3.10,DNN 请求构成变化的影响,thesis/figures/fig3-9.pdf,,03_基于历史增强与风险感知的多DNN推理调度方法.docx,word/media/hera-fig-07.svg
+4.1,DAG 任务卸载与服务缓存系统示意图,thesis/figures/fig4-1.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-system-cn.svg
+4.2,TCOP 整体方法框架,thesis/figures/fig4-tcop-framework.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-framework-original.svg
+4.3,学习型方法的训练收敛曲线,thesis/figures/fig4-2.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-1.svg
+4.4,主环境下不同方法的平均应用完成时间与平均场景 P95,thesis/figures/fig4-3.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-2.svg
+4.5,不同工作流类型下各方法的平均应用完成时间,thesis/figures/fig4-4.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-3.svg
+4.6,计算与缓存资源共同扩展时的平均应用完成时间,thesis/figures/fig4-5.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-4.svg
+4.7,不同方法的服务覆盖与缓存利用,thesis/figures/fig4-6.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-5.svg
+4.8,不同方法的应用完成时间与主要关键路径时延分量,thesis/figures/fig4-7.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-6.svg
+4.9,不同缓存机制与卸载策略组合下的平均应用完成时间,thesis/figures/fig4-8.pdf,,04_面向异构缓存约束的服务协调与DAG任务卸载方法.docx,word/media/tcop-fig-4-7.svg

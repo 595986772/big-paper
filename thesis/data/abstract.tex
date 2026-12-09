@@ -1,0 +1,29 @@
+% !TeX root = ../thesis.tex
+
+\begin{cabstract}
+
+边缘应用的低时延需求对任务调度提出了不同要求。模型预部署的多深度神经网络（DNN）推理需在动态负载和并发干扰下协调批处理效率与请求截止期限；缓存受限的有向无环图（DAG）应用需结合任务依赖，协调服务副本布局与任务执行位置。本文围绕异构边缘环境开展上述两类研究，具体工作如下：
+
+（1）针对多 DNN 在线推理中历史执行反馈利用不足、批处理等待与截止期限风险难以协调的问题，本文建立事件驱动的调度模型，并提出历史增强与风险感知调度方法 HERA。该方法利用门控循环单元（GRU）编码近期已完成批次的执行反馈，并依据请求紧迫度与队列压力筛选候选动作，在离散软演员—评论家（SAC）框架下联合选择任务队列、批大小、执行设备与等待动作（WAIT），兼顾尾部时延、服务等级协议（SLA）违约率（超期请求占比）与执行能耗。基于实测性能剖面的仿真实验表明，对八个静态负载水平下的结果等权平均后，相较先来先服务（FCFS）方法，HERA 的平均 SLA 违约率和平均端到端第 99 百分位（P99）时延分别降低 14.24\% 和 26.77\%；在随机切换负载场景下，两项指标分别降低 8.79\% 和 20.12\%。
+
+（2）针对缓存受限 DAG 应用的服务布局与任务卸载协调问题，本文建立联合优化模型，提出双时间尺度协调方法 TCOP。在慢时间尺度，中央协调器运行需求驱动的缓存协调机制（DCC），依据历史服务请求、执行反馈和既有副本分布，在各服务器的缓存容量约束下更新缓存配置；在快时间尺度，各入口服务器采用成对 Dueling Double 深度 Q 网络（Pairwise PD3QN）为就绪任务选择执行位置。该网络将任务与服务器特征配对，通过共享评分估计动作价值。基于五类科学工作流的仿真实验表明，在主实验配置下的冻结评估中，TCOP 的平均应用完成时间为 0.2668 s，较 DAOC 和采用相同 DCC 缓存机制的离散 SAC 分别降低 65.51\% 和 11.09\%。交叉组合与机制分析表明，TCOP 的整体性能改善主要体现在服务加载时延降低，并伴随服务覆盖扩大和本地缓存利用提高。
+
+\end{cabstract}
+
+\ckeywords{边缘计算；多 DNN 推理；任务卸载；服务缓存；深度强化学习}
+
+\begin{eabstract}
+
+\begin{center}
+\bfseries Low-Latency Task Scheduling Methods for Heterogeneous Edge Environments
+\end{center}
+
+Low-latency edge applications place different demands on task scheduling. Online inference with multiple predeployed deep neural networks (DNNs) must balance batching efficiency against request deadlines under dynamic workloads and execution interference. Cache-constrained directed acyclic graph (DAG) applications must coordinate service replica placement with task execution locations while satisfying task dependencies. This thesis studies these two scenarios in heterogeneous edge environments. The main contributions are as follows:
+
+(1) To address underused historical execution feedback and the difficulty of balancing batching delays against deadline risks in online multi-DNN inference, this thesis develops an event-driven scheduling model and proposes HERA, a history-enhanced risk-aware scheduling method. HERA uses a gated recurrent unit (GRU) to encode execution feedback from recently completed batches and filters candidate actions based on request urgency and queue pressure. Within a discrete soft actor-critic (SAC) framework, it jointly selects the task queue, batch size, execution device, and waiting action, accounting for tail latency, service-level agreement (SLA) violations, and execution energy. Simulations driven by measured performance profiles show that, with equal weighting across eight static load levels, HERA reduced the average SLA violation rate and average end-to-end 99th-percentile (P99) latency by 14.24\% and 26.77\%, respectively, relative to first-come, first-served (FCFS). Under randomly switching workloads, the corresponding reductions were 8.79\% and 20.12\%.
+
+(2) To coordinate service placement and task offloading for cache-constrained DAG applications, this thesis develops a joint optimization model and proposes TCOP, a two-timescale coordination method. On the slow timescale, a central coordinator runs demand-driven coordinated caching (DCC), updating cache configurations under per-server capacity constraints using historical service requests, execution feedback, and the existing replica distribution. On the fast timescale, each ingress server uses a pairwise dueling double deep Q-network (Pairwise PD3QN) to select execution locations for ready tasks. The network pairs task and server features and estimates action values through a shared scoring function. In simulations using five types of scientific workflows, TCOP achieved an average application completion time of 0.2668~s in frozen evaluation under the main experimental configuration, reducing this time by 65.51\% relative to DAOC and by 11.09\% relative to discrete SAC with the same DCC caching mechanism. Cross-combination experiments and mechanism analyses indicate that TCOP's overall performance improvement is mainly reflected in lower service loading latency, alongside broader service coverage and greater local cache utilization.
+
+\end{eabstract}
+
+\ekeywords{Edge computing; multi-DNN inference; task offloading; service caching; deep reinforcement learning}

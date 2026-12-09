@@ -1,0 +1,811 @@
+% !TeX root = ../thesis.tex
+
+\chapter[面向异构缓存约束的服务协调与 DAG 任务卸载方法]{面向异构缓存约束的服务协调与\\DAG 任务卸载方法}
+
+\label{chap:4}
+
+\FloatBarrier
+
+\section{DAG 任务卸载问题引入}
+
+\label{sec:4-1}
+
+第三章面向模型已预部署、请求相互独立的推理场景，重点协调队列、设备与批处理决策。本章转向服务缓存受限的 DAG 应用，任务执行还需考虑服务镜像的获取与前驱数据的到达。因此，本章结合任务依赖协调服务副本布局与执行位置，以应用整体完成时间评价调度效果。
+
+在多边缘服务器环境中，入口服务器接收 DAG 应用，并为当前可分配任务选择执行位置。服务器的计算能力与缓存容量存在差异，有限缓存无法在每台服务器上保存全部服务。若目标服务器未缓存所需服务，任务需从其他边缘服务器或云端加载；若前驱与后继分配到不同服务器，还会产生依赖数据传输开销\upcite{ref5}。因此，算力较强的服务器未必对应更短的应用完成时间。
+
+服务缓存和任务卸载相互影响：缓存配置决定可直接利用的服务副本及远程加载代价，卸载决策改变各服务器的服务需求。仅按本地需求独立更新缓存\upcite{ref32}，可能在有限槽位中保留较多重复副本，难以兼顾全网服务覆盖；逐任务同时调整全网缓存，则需反复处理较大的组合决策空间。卸载策略还需结合当前任务需求、前驱位置与服务器特征，比较不同执行位置的适配程度。
+
+针对上述问题，本章提出双时间尺度服务缓存协调与任务卸载方法 TCOP。在慢时间尺度，根据历史需求与执行反馈协调跨服务器服务缓存；在快时间尺度，将当前任务与候选服务器特征配对，通过共享评分结构选择执行位置，以降低平均应用完成时间。后续依次介绍系统模型与问题定义、算法设计及实验结果分析。
+
+\FloatBarrier
+
+\section{系统模型与问题建模}
+
+\label{sec:4-2}
+
+本节依次描述异构边缘系统、DAG 任务及其通信与执行开销，并给出服务缓存与任务卸载的联合优化问题。本章以 \(k\) 表示缓存周期编号，以 \(t\) 表示任务分配步，两者均不同于任务在统一时间轴上的完成时刻。本章主要符号见表~\ref{tab:4-1}。
+
+\begin{table}[H]
+\centering
+\caption{本章主要符号说明}
+\label{tab:4-1}
+\wuhao[1.25]
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{0.90}
+\begin{tabular}{@{}>{\centering\arraybackslash}p{\dimexpr 0.28\linewidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.53\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.19\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{符号} & \textbf{含义} & \textbf{单位或取值} \\
+\midrule
+\(M,S,Q\) & 应用实例数、边缘服务器数与服务种类数 & 正整数 \\
+\(k,t\) & 缓存周期编号与任务分配步 & 非负整数 \\
+\(G_m,V_m,E_m\) & 应用 DAG、任务集合与依赖边集合 & - \\
+\(V_m^{out},\Omega_{m,t}\) & 出口任务集合与当前已分配任务集合 & - \\
+\(A_m,F_{m,i}\) & 应用到达与任务完成的统一时间轴时刻 & s \\
+\(T_m\) & 相对应用到达时刻的应用完成时间 & s \\
+\(c_{m,i},W_s\) & 任务计算量与服务器外生后台工作量 & CPU 周期 \\
+\(f_s\) & 服务器 CPU 频率 & CPU 周期/s \\
+\(d_{m,i}^{in},d_{m,j,i}\) & 初始输入数据量与前驱依赖数据量 & bit \\
+\(q_{m,i}\) & 任务所需服务编号 & \(\{1,\ldots,Q\}\) \\
+\(K_s,B\) & 服务器缓存容量与系统总缓存槽位数 & 槽位 \\
+\(L_q\) & 服务镜像大小 & bit \\
+\(\ell_{s^{\prime},s},\ell_s^c\) & 服务器间及云端的单位数据传输时间 & s/bit \\
+\(R_{m,g_m}^{u}\) & 用户至入口服务器的上行速率 & bit/s \\
+\(g_m,s_{m,i}\) & 入口服务器与任务执行服务器编号 & \(\{1,\ldots,S\}\) \\
+\(X^{(k)}\) & 缓存周期内的服务缓存配置矩阵 & \(\{0,1\}^{S\times Q}\) \\
+\(x_{s,q}^{(k)},a_{m,i,s}\) & 服务缓存变量与任务分配变量 & \(\{0,1\}\) \\
+\(R_{m,i,s}^{pre}\) & 前驱数据到齐时刻 & s \\
+\(\tau_{m,i,s}^{usr},\tau_{m,i,s}^{svc}\) & 初始输入传输与服务加载时延 & s \\
+\(\tau_s^{wait},\tau_{m,i,s}^{cmp}\) & 后台等待与任务计算时延 & s \\
+\(\Gamma_{k-1},z_{m,i}\) & 周期开始前的历史信息与当前卸载状态 & - \\
+\(\pi_C,\pi_O\) & 服务缓存策略与逐任务卸载策略 & - \\
+\(\lambda_{s,q}^{(k)},\omega_{s,k}\) & 历史服务需求权重与服务器执行质量权重 & 无量纲 \\
+\(J_k(X),C_{upd}\) & 历史加权加载节省与配置更新代价 & s \\
+\(h_s^{(k)},H_{\min}\) & 配置年龄与最小保持周期 & 缓存周期数 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{系统模型}
+
+\label{sec:4-2-1}
+
+系统由移动用户、互联边缘服务器与远端云组成，如图~\ref{fig:4-1}所示。用户将 DAG 应用提交至最近的边缘服务器，该服务器作为入口，为应用中的各任务选择执行位置。任务可在入口服务器或其他可达边缘服务器上执行，服务器之间传输任务数据及服务镜像；云端只提供服务镜像，不参与任务执行\upcite{ref5,ref32}。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\linewidth,height=0.69\textheight,keepaspectratio]{figures/fig4-1.pdf}
+\caption{DAG 任务卸载与服务缓存系统示意图}
+\label{fig:4-1}
+\end{figure}
+
+图中以八个任务和三台服务器为例，任务节点标注所需服务，服务器内列出分配任务与缓存副本。未命中服务可经边缘互联链路或从云端按需加载，零缓存服务器仍可执行任务。
+
+考虑 \(M\) 个应用实例、\(S\) 台边缘服务器和 \(Q\) 种服务，分别以 \(m \in \left\{ 1,\ldots,M \right\}\)、\(s \in \left\{ 1,\ldots,S \right\}\) 和 \(q \in \left\{ 1,\ldots,Q \right\}\) 编号。服务器 \(s\) 的 CPU 频率为 \(f_{s}\)，缓存容量为 \(K_{s}\)。服务器间的计算能力与缓存容量可以不同。每种服务占用一个缓存槽位，记容量向量为 \(K = \left( K_{1},\ldots,K_{S} \right)\)、系统总缓存槽位数为 \(B\)，则有
+
+\begin{equation}
+\label{eq:4-1}
+K_{s} \in \{ 0,1,\ldots,Q\},\quad\quad s = 1,\ldots,S,\ \ B = \sum_{s = 1}^{S}K_{s}
+\end{equation}
+
+服务缓存配置在周期开始时更新，并在周期内保持不变；入口服务器则逐任务决定卸载位置。两类决策分别确定服务副本分布和任务执行资源，通过服务获取开销相互联系。
+
+\FloatBarrier
+
+\subsection{DAG 表示与通信模型}
+
+\label{sec:4-2-2}
+
+应用 \(m\) 的任务依赖关系表示为
+
+\begin{equation}
+\label{eq:4-2}
+G_{m} = \left( V_{m},E_{m} \right),\quad\quad E_{m} \subseteq V_{m} \times V_{m}
+\end{equation}
+
+其中，\(V_{m}\) 为真实任务集合，\(E_{m}\) 为依赖边集合。若 \((j,i) \in E_{m}\)，任务 \(i\) 需等待前驱 \(j\) 完成且其输出到达执行服务器。任务 \(i\) 所需 CPU 周期数、初始输入量和服务类型分别为 \(c_{m,i}\)、\(d_{m,i}^{in}\) 和 \(q_{m,i}\)；其直接前驱与直接后继集合分别记为 \({Pred}_{m,i}\) 和 \({Succ}_{m,i}\)，前驱 \(j\) 向该任务传输的数据量为 \(d_{m,j,i}\)。无直接后继的任务构成出口任务集合：
+
+\begin{equation}
+\label{eq:4-3}
+V_{m}^{out} = \{ i \in V_{m}:\text{Succ}_{m,i} = \varnothing\}
+\end{equation}
+
+应用接纳时，其完整 DAG 拓扑与任务静态属性已知。环境按依赖关系和既定拓扑次序给出当前可分配任务，入口服务器只为该任务选择执行服务器，不同时优化整个 DAG 的任务分配次序。记第 \(t\) 次卸载决策后的已分配任务集合为 \(\Omega_{m,t}\)、任务数为 \(N_{m}\)，则
+
+\begin{equation}
+\label{eq:4-4}
+\Omega_{m,0} = \varnothing,\quad\quad\Omega_{m,N_{m}} = V_{m},\quad\quad N_{m} = \left| V_{m} \right|
+\end{equation}
+
+每次分配后，环境依据前驱的执行位置与完成时刻、当前缓存配置及服务器参数递推任务完成时刻，再推进后续分配。任务分配步仅表示决策次序，不直接表示物理时间的流逝。
+
+记 \(g_{m}\) 为应用 \(m\) 的入口服务器，\(R_{m,g_{m}}^{u}\) 为用户至入口服务器的上行速率，\(\ell_{s',s}\) 为源服务器 \(s'\) 至目标服务器 \(s\) 的单位数据传输时间，且 \(\ell_{s,s} = 0\)。该参数由直连链路或既定多跳路径确定。任务初始输入先上传到入口服务器，必要时再转发至执行服务器，输入传输时延为
+
+\begin{equation}
+\label{eq:4-5}
+\tau_{m,i,s}^{usr} = d_{m,i}^{\text{in}}\left( \frac{1}{R_{m,g_{m}}^{u}} + \ell_{g_{m},s} \right)
+\end{equation}
+
+当任务在入口服务器执行时，式~\eqref{eq:4-5}的服务器间转发项为零。除初始输入外，任务还需接收全部直接前驱的输出。记应用到达时刻为 \(A_{m}\)，前驱 \(j\) 的完成时刻与执行位置分别为 \(F_{m,j}\)、\(s_{m,j}\)，则任务 \(i\) 在服务器 \(s\) 上的前驱数据到齐时刻为
+
+\begin{equation}
+\label{eq:4-6}
+R_{m,i,s}^{pre} = \left\{ \begin{matrix}
+A_{m}, & {Pred}_{m,i} = \varnothing, \\
+\max_{j \in {Pred}_{m,i}}\left( F_{m,j} + d_{m,j,i}\ell_{s_{m,j},s} \right), & {Pred}_{m,i} \neq \varnothing
+\end{matrix} \right.\ 
+\end{equation}
+
+式~\eqref{eq:4-6}取各前驱输出到达目标服务器的最晚时刻；无前驱任务以应用到达时刻为起点。前驱与当前任务位于同一服务器时，相应的依赖数据传输项为零。
+
+\subsection{任务执行时间模型}
+
+\label{sec:4-2-3}
+
+服务器后台等待以外生工作量 \(W_{s}\) 表征，其单位为 CPU 周期数。任务 \(i\) 在服务器 \(s\) 上的计算时延与后台等待时延分别为
+
+\begin{equation}
+\label{eq:4-7}
+\tau_{m,i,s}^{cmp} = \frac{c_{m,i}}{f_{s}},\ \ \tau_{s}^{wait} = \frac{W_{s}}{f_{s}}
+\end{equation}
+
+本章采用多核并行的简化模型，以外生后台工作量刻画等待，不显式建模用户任务之间的排队竞争，也不设置批处理决策。服务器频率同时影响计算与后台等待时延，缓存布局则通过服务获取开销影响任务完成时刻。
+
+记 \(s_{m,i}\) 为任务 \(i\) 的执行服务器，\(\tau_{m,i,s}^{svc}\) 为服务加载时延，其定义见 \ref{sec:4-2-4}~节。以前驱数据到齐为起点，将初始输入传输、服务加载、后台等待和计算作为顺序阶段，任务完成时刻为
+
+\begin{equation}
+\label{eq:4-8}
+F_{m,i} = R_{m,i,s}^{pre} + \tau_{m,i,s}^{usr} + \tau_{m,i,s}^{svc} + \tau_{s}^{wait} + \tau_{m,i,s}^{cmp},\quad s = s_{m,i}
+\end{equation}
+
+式~\eqref{eq:4-8}保留上述阶段的顺序累加关系，不计各阶段之间的重叠执行。\(F_{m,i}\) 是统一时间轴上的完成时刻，而 \(F_{m,i} - A_{m}\) 是相对应用到达时刻的任务完成时间。应用需等待全部出口任务完成，其完成时间定义为
+
+\begin{equation}
+\label{eq:4-9}
+T_{m} = \max_{i \in V_{m}^{out}}\left( F_{m,i} - A_{m} \right)
+\end{equation}
+
+因此，应用完成时间由最晚完成的出口任务决定，而不是所有任务耗时之和。单出口时，式~\eqref{eq:4-9}退化为该出口相对应用到达时刻的完成时间。卸载位置改变局部开销后，还会通过前驱递推关系影响后续任务。
+
+\subsection{服务缓存与服务获取模型}
+
+\label{sec:4-2-4}
+
+记第 \(k\) 个缓存周期的配置为 \(X^{(k)} = \left\lbrack x_{s,q}^{(k)} \right\rbrack\)。当服务器 \(s\) 缓存服务 \(q\) 时，\(x_{s,q}^{(k)} = 1\)，否则取零。同一服务允许在多台服务器上保留副本，但各服务器均须满足自身容量约束：
+
+\begin{equation}
+\label{eq:4-10}
+\sum_{q = 1}^{Q}x_{s,q}^{(k)} \leq K_{s},\quad\quad x_{s,q}^{(k)} \in \{ 0,1\},\quad\quad s = 1,\ldots,S
+\end{equation}
+
+服务的缓存占用按槽位计量，镜像大小则用于计算加载时延。记服务 \(q\) 的镜像大小为 \(L_{q}\)，服务器 \(s\) 从云端获取单位服务数据的时间为 \(\ell_{s}^{c}\)。目标服务器未缓存所需服务时，从云端或已有边缘副本中选择加载时延最小的来源，对应的单位服务获取时间为
+
+\begin{equation}
+\label{eq:4-11}
+\phi_{s,q}\left( X^{(k)} \right) = min\left\{ \ell_{s}^{c},\ \min_{s':x_{s',q}^{(k)} = 1}\ell_{s',s} \right\}
+\end{equation}
+
+若服务在边缘侧没有副本，式~\eqref{eq:4-11}的内层最小值取 \(+ \infty\)，由云端提供服务。根据任务需求与目标服务器的缓存状态，服务加载时延为
+
+\begin{equation}
+\label{eq:4-12}
+\tau_{m,i,s}^{svc} = L_{q_{m,i}}\phi_{s,q_{m,i}}\left( X^{(k)} \right)\left( 1 - x_{s,q_{m,i}}^{(k)} \right)
+\end{equation}
+
+目标服务器已缓存服务时，式~\eqref{eq:4-12}取零；未命中时，加载时延由镜像大小及可用来源共同决定。所有可达边缘服务器均可通过缓存或按需加载获得服务，因此 \(K_{s} = 0\) 的服务器仍可执行任务。
+
+按需加载不改变持久缓存矩阵 \(X^{(k)}\)，也不形成供后续任务复用的缓存副本。若目标服务器仍未缓存某项服务，后续同类任务仍需计入该服务的加载时延。周期性缓存更新与任务执行前的临时服务获取是两类不同操作。
+
+\subsection{优化目标与问题定义}
+
+\label{sec:4-2-5}
+
+服务缓存策略 \(\pi_{C}\) 决定各周期的配置，卸载策略 \(\pi_{O}\) 为当前任务选择执行服务器。记 \(a_{m,i,s}\) 为二元任务分配变量，任务 \(i\) 分配至服务器 \(s\) 时取一，否则取零。两类策略均使用决策时可获得的信息。
+
+缓存策略使用周期开始前的历史记录。记 \(\Gamma_{k - 1}\) 为第 \(k\) 个周期开始前已观测的服务请求、任务执行反馈与既有缓存配置；\(K\)、\(L\) 和 \(\ell\) 分别汇总缓存容量、镜像大小以及边缘互连与云端加载链路参数，则
+
+\begin{equation}
+\label{eq:4-13}
+X^{(k)} = \pi_{C}\left( \Gamma_{k - 1},K,L,\ell \right)
+\end{equation}
+
+卸载状态 \(z_{m,i}\) 汇总当前任务属性、前驱位置、缓存配置与历史执行质量权重。其状态空间 \(\mathcal{Z}^{cau}\) 由已知 DAG 静态属性及决策时可获得的信息确定，不包含尚未观测到的未来执行反馈。相应决策写为
+
+\begin{equation}
+\label{eq:4-14}
+\begin{matrix}
+s_{m,i} = \pi_{O}\left( z_{m,i} \right),\quad z_{m,i} \in \mathcal{Z}^{cau}, \\
+a_{m,i,s} = \mathbb{I}\{ s = s_{m,i}\},\quad s = 1,\ldots,S
+\end{matrix}
+\end{equation}
+
+其中，\({\mathbb{I}}\left\{ \cdot \right\}\) 为示性函数。考虑包含 \(M\) 个应用实例的评价时域，以平均应用完成时间的期望为目标，联合优化问题表示为
+
+\begin{equation}
+\label{eq:4-15}
+\begin{matrix}
+P1:\quad\min_{\pi_{C},\pi_{O}}\quad\mathbb{E}\left\lbrack \frac{1}{M}\sum_{m = 1}^{M}T_{m} \right\rbrack \\
+s.t.\quad\sum_{s = 1}^{S}a_{m,i,s} = 1,\quad m = 1,\ldots,M,\ i \in V_{m}, \\
+\sum_{q = 1}^{Q}x_{s,q}^{(k)} \leq K_{s},\quad s = 1,\ldots,S,\ \forall k, \\
+a_{m,i,s} \in \{ 0,1\},\quad x_{s,q}^{(k)} \in \{ 0,1\}
+\end{matrix}
+\end{equation}
+
+式~\eqref{eq:4-15}中的完成时间由通信、服务加载及任务完成时刻递推关系确定，期望针对工作流、网络与服务器状态的随机性。约束分别要求每个任务唯一分配、各服务器满足缓存容量限制，以及决策变量取二元值；DAG 依赖由式~\eqref{eq:4-6}与式~\eqref{eq:4-8}保证，策略还须满足式~\eqref{eq:4-13}和式~\eqref{eq:4-14}的信息条件。
+
+缓存配置改变服务获取代价，卸载位置又决定各服务器观察到的服务需求，两类离散决策相互耦合。下一节利用两类决策更新频率的差异，在慢时间尺度协调服务缓存，在快时间尺度选择任务执行位置。
+
+\FloatBarrier
+
+\section{TCOP 算法设计}
+
+\label{sec:4-3}
+
+TCOP 由慢时间尺度的 DCC 服务缓存协调机制和快时间尺度的 Pairwise PD3QN 任务卸载策略组成。DCC 在缓存周期结束后汇总历史需求与执行反馈，确定下一周期的服务副本布局；Pairwise PD3QN 在周期内固定的缓存配置下，为当前任务选择执行服务器。本节依次介绍缓存协调机制、卸载决策建模、任务—服务器匹配评分网络及训练流程。整体框架如图~\ref{fig:tcop-framework}所示。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth,keepaspectratio]{figures/fig4-tcop-framework.pdf}
+\caption{TCOP 整体方法框架}
+\label{fig:tcop-framework}
+\end{figure}
+
+\FloatBarrier
+
+\subsection{DCC 服务缓存协调机制}
+
+\label{sec:4-3-1}
+
+\textbf{（1）历史统计与评分}
+
+DCC 以所有服务均从云端加载为比较基准，评价候选缓存配置可节省的服务获取时间。记 \(\lambda_{s,q}^{(k)}\) 为截至周期 \(k\) 的历史需求权重，即分配至服务器 \(s\) 且需要服务 \(q\) 的请求占全网服务请求的平滑比例。候选配置 \(X\) 的历史加权加载节省为
+
+\begin{equation}
+\label{eq:4-16}
+J_{k}(X) = \sum_{s = 1}^{S}{\sum_{q = 1}^{Q}\lambda_{s,q}^{(k)}}L_{q}\left\lbrack \ell_{s}^{c} - \phi_{s,q}(X) \right\rbrack
+\end{equation}
+
+其中，\(\phi_{s,q}(X)\) 按式~\eqref{eq:4-11}计算；单位获取时间差乘以镜像大小 \(L_{q}\)，得到单次请求相对云端加载的时延节省，再按历史需求加权。记周期内已分配任务总数为 \(n_{k}\)、服务器—服务请求数为 \(Y_{s,q}^{(k)}\)，需求权重按指数移动平均更新：
+
+\begin{equation}
+\label{eq:4-17}
+\lambda_{s,q}^{(k)} = \left\{ \begin{matrix}
+\left( 1 - \alpha_{d} \right)\lambda_{s,q}^{(k - 1)} + \alpha_{d}\frac{Y_{s,q}^{(k)}}{n_{k}}, & n_{k} > 0, \\
+\lambda_{s,q}^{(k - 1)}, & n_{k} = 0
+\end{matrix} \right.\ 
+\end{equation}
+
+其中，\(\alpha_{d}\) 为需求平滑系数。无请求时保留原权重。为区分服务器的历史执行质量，DCC 对分配至服务器 \(s\) 的任务统计计算时延与后台等待时延之和的均值，记为 \(\tau_{s,k}^{obs}\)；服务加载与前驱通信不计入该观测。若本周期该服务器的任务数 \(n_{s,k}\) 大于零，则
+
+\begin{equation}
+\label{eq:4-18}
+\mu_{s,k} = \left( 1 - \alpha_{h} \right)\mu_{s,k - 1} + \alpha_{h}\tau_{s,k}^{obs},\quad\quad n_{s,k} > 0
+\end{equation}
+
+其中，\(\alpha_{h}\) 为执行反馈平滑系数。首次观测时以 \(\tau_{s,k}^{obs}\) 初始化 \(\mu_{s,k}\)，无本地新观测时保持原值。评分所用时延估计 \(\mu_{s,k}^{fb}\) 优先取本地历史值；缺少本地历史时，取全网任务平均执行时延的移动平均。另以相同方式平滑本周期平均 CPU 周期数，得到 \(c_{k}^{ema}\)，将 \(\frac{c_{k}^{ema}}{c_{\max}}\) 限制在区间 \(\lbrack 0,1\rbrack\) 内得到 \(\chi_{k}\)。服务器执行质量权重为
+
+\begin{equation}
+\label{eq:4-19}
+\omega_{s,k} = \left( \frac{\min_{s' = 1,\ldots,S}\mu_{s',k}^{fb}}{\max\left\{ \mu_{s,k}^{fb},\varepsilon_{num} \right\}} \right)^{w_{c}\chi_{k}}
+\end{equation}
+
+其中，\(c_{\max}\) 为计算量参考上限，\(w_{c}\) 控制权重调整强度，\(\varepsilon_{num}\) 为防止除零的数值下限。历史执行时延较短的服务器获得较高权重；\(\chi_{k}\) 越大，对较慢服务器的评分折减越明显。权重初始取一，\(\chi_{k} = 0\) 时也统一取一。周期结束后得到的 \(\omega_{k}\) 在下一周期启用，因此周期 \(k\) 内卸载决策使用 \(\omega_{k - 1}\)。
+
+\textbf{（2）候选配置构造}
+
+向服务器 \(s\) 添加服务 \(q\) 时，将候选配置中的对应元素由零改为一，得到 \(X'\)。以 \(\nu_{q}(X)\) 表示当前配置中该服务的副本数，边际加载节省与添加评分分别为
+
+\begin{equation}
+\label{eq:4-20}
+\begin{gathered}
+\Delta_{s,q}^{(k)}(X) = J_{k}\left( X' \right) - J_{k}(X) \\
+\psi_{s,q}^{(k)}(X) = \frac{\omega_{s,k}\Delta_{s,q}^{(k)}(X)}{1 + \nu_{q}(X)}
+\end{gathered}
+\end{equation}
+
+该评分结合边际加载节省、服务器执行质量和已有副本数。仅配置年龄 \(h_s^{(k)}\) 达到最小保持周期 \(H_{\min}\) 的服务器允许调整，其余保持当前配置。贪心构造步骤见算法~\ref{alg:4-1}。
+
+贪心添加后，DCC 通过服务替换修复全网需求服务覆盖。替换仅作用于允许调整的服务器，以尚无边缘副本的需求服务替换已有服务；若被替换服务仍有历史需求，须在其他服务器上保留其副本。在服务器 \(s\) 上以服务 \(q\) 替换服务 \(r\)，得到新候选配置 \(X'\)，替换评分为
+
+\begin{equation}
+\label{eq:4-21}
+g_{s,r,q}^{(k)}(X) = \omega_{s,k}\left\lbrack J_{k}\left( X' \right) - J_{k}(X) \right\rbrack
+\end{equation}
+
+覆盖修复不要求替换评分为正，允许加载节省下降但需求服务覆盖增加的替换；所得候选配置 \(X_c^{(k)}\) 仍须通过更新判定。
+
+\textbf{（3）配置更新判定}
+
+配置更新代价按更新前的副本布局计算，仅累加新增缓存服务的加载时延：
+
+\begin{equation}
+\label{eq:4-22}
+C_{upd}\left( X^{(k)},X_{c}^{(k)} \right) = \sum_{s = 1}^{S}{\sum_{q:x_{s,q}^{(k)} = 0,\ x_{c,s,q}^{(k)} = 1}^{}{L_{q}\phi_{s,q}\left( X^{(k)} \right)}}
+\end{equation}
+
+保留或移除已有服务不计入式~\eqref{eq:4-22}。该量用于判断是否接受候选配置，不代表真实容器迁移或端到端部署的完整耗时。记周期请求数的移动平均为 \(n_{k}^{ema}\)，预计请求数取 \(n_{k}^{est} = \max\left\{ n_{k}^{ema},1 \right\}\)，无请求时保留平滑估计。将至少在一台服务器上具有正历史需求的服务组成集合 \(Q_{k}^{+}\)，以 \({Cov}_{k}(X)\) 表示其中已有边缘副本的服务种类数。将候选布局的覆盖数量与加载节省分别减去当前布局的对应值，所得增量记为 \({\Delta Cov}_{k}\) 和 \({\Delta J}_{k}\)。更新规则为
+
+\begin{equation}
+\label{eq:4-23}
+X^{(k + 1)} = \left\{ \begin{matrix}
+X_{c}^{(k)}, & \Delta{Cov}_{k} > 0, \\
+X_{c}^{(k)}, & \Delta{Cov}_{k} = 0\quad\text{ and }\quad n_{k}^{est}\Delta J_{k} > \eta_{hys}C_{upd}, \\
+X^{(k)}, & \text{otherwise}
+\end{matrix} \right.\ 
+\end{equation}
+
+其中，\(\eta_{hys}\) 为更新代价门槛系数。覆盖增加时接受候选配置；覆盖相同时，仅在预计加载节省超过代价门槛时接受；其余情况保留当前配置。算法~\ref{alg:4-1} 汇总协调流程及配置年龄、周期统计的更新规则，输出的配置和执行质量权重在下一周期启用。
+
+\begin{algorithm}[htbp]
+\caption{DCC 服务缓存协调}
+\label{alg:4-1}
+\wuhao[1.3]
+\noindent 输入：历史信息 \(\Gamma_k\)、当前配置 \(X^{(k)}\)、容量 \(K\)、镜像大小 \(L\)、链路参数 \(\ell\)，以及跨周期保留的平滑统计与配置年龄。\par
+\noindent 输出：下一周期配置 \(X^{(k+1)}\) 及执行质量权重 \(\omega_k\)。
+\begin{enumerate}[leftmargin=2em,label=\arabic*.,itemsep=0.2em,parsep=0pt,partopsep=0pt,topsep=0.3em]
+\item 按式~\eqref{eq:4-17}—\eqref{eq:4-19}更新需求、执行反馈及执行质量权重。
+\item 令 \(X_g\leftarrow X^{(k)}\)；在候选配置中清空满足 \(h_s^{(k)}\geq H_{\min}\) 的服务器缓存条目。
+\item 当存在评分为正的可行添加时，重复步骤 4～5。
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{选择使式~\eqref{eq:4-20}的添加评分最大的 \((s,q)\)，令 \(X_g[s,q]\leftarrow1\)。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{更新剩余容量、服务副本数和候选集合。}
+\item 令 \(X_c^{(k)}\leftarrow X_g\)。
+\item 当存在能够增加需求服务覆盖的可行替换时，重复步骤 8～9。
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{选择使式~\eqref{eq:4-21}的替换评分最大的 \((s,r,q)\)。}
+\item \hspace*{1em}\parbox[t]{\dimexpr\linewidth-1em\relax}{令 \(X_c^{(k)}[s,r]\leftarrow0\)，\(X_c^{(k)}[s,q]\leftarrow1\)。}
+\item 按式~\eqref{eq:4-22}计算新增服务的累计加载代价。
+\item 按式~\eqref{eq:4-23}接受候选配置或保留当前配置。
+\item 将配置变化的服务器年龄重置为零，其余年龄加一并以 \(H_{\min}\) 为上限；清零周期请求计数，保留历史平滑统计，返回 \(X^{(k+1)}\) 和 \(\omega_k\)。
+\end{enumerate}
+\noindent 可行操作仅作用于允许调整的服务器，并满足容量约束和上述覆盖保护条件。
+\end{algorithm}
+\FloatBarrier
+
+\subsection{任务卸载决策过程建模}
+
+\label{sec:4-3-2}
+
+快时间尺度的卸载过程以一次任务分配为决策步。环境按 DAG 依赖关系和既定拓扑次序提供当前可分配任务，策略仅选择执行服务器。对于应用 \(m\) 的当前任务 \(i\)，以深度 Q 学习\upcite{ref37}构建卸载策略，其输入状态为
+
+\begin{equation}
+\label{eq:4-24}
+z_{m,i} = \left\lbrack {\overline{F}}_{m,i}^{pre},{\overline{c}}_{m,i},{\overline{d}}_{m,i}^{\text{in}}\text{,vec}\left( X^{(k)} \right),p_{m,i},\omega_{k - 1},e_{m,i}^{cur},e_{m,i}^{suc},\rho_{m,i} \right\rbrack
+\end{equation}
+
+其中，\({\overline{F}}_{m,i}^{pre}\)、\({\overline{c}}_{m,i}\) 和 \({\overline{d}}_{m,i}^{in}\) 分别为缩放后的前驱最晚完成时刻、计算量与初始输入量；\(vec\left( X^{(k)} \right)\) 为展开后的缓存矩阵；\(p_{m,i}\) 标记直接前驱所在服务器。\(e_{m,i}^{cur}\) 与 \(e_{m,i}^{suc}\) 分别标记当前任务和直接后继所需服务，对应位置取一，其余取零。\(\rho_{m,i}\) 为任务深度与应用内最大深度之比，出口深度取一，其他任务深度取直接后继最大深度加一。上述拓扑与服务需求均来自应用接纳时已知的 DAG。
+
+前驱时间特征按应用开始分配时保存的参考尺度 \(T_{m}^{ref}\) 缩放：
+
+\begin{equation}
+\label{eq:4-25}
+{\overline{F}}_{m,i}^{pre} = \left\{ \begin{matrix}
+\frac{\max_{j \in {Pred}_{m,i}}F_{m,j}}{T_{m}^{ref}}, & {Pred}_{m,i} \neq \varnothing, \\
+0, & {Pred}_{m,i} = \varnothing
+\end{matrix} \right.\ 
+\end{equation}
+
+在第~\ref{sec:4-4-1}~节的实验设置下，各应用的到达时刻均为零，式~\eqref{eq:4-25}中的完成时刻与相对应用到达时刻的完成时间在数值上相同。参考尺度按用户分别保存，初值为 1 s，在当前应用分配期间保持不变。训练时，在该用户应用的全部真实任务完成分配后，以原尺度的 0.9 倍与本次应用完成时间的 0.1 倍之和更新，供其下一应用使用。计算量与初始输入量的缩放方式为
+
+\begin{equation}
+\label{eq:4-26}
+{\overline{c}}_{m,i} = \frac{c_{m,i}}{c_{\max}},\quad\quad{\overline{d}}_{m,i}^{in} = \frac{d_{m,i}^{in}}{D_{\max}}
+\end{equation}
+
+其中，\(c_{\max}\) 与 \(D_{\max}\) 的单位分别为 CPU 周期数和 bit。以上三项连续特征不作上限截断，缩放值超过一时保留原值；冻结评估沿用训练结束时的参考尺度。策略动作仍为服务器编号 \(s_{m,i} \in \left\{ 1,\ldots,S \right\}\)，未缓存所需服务的可达服务器也可选择，其服务加载代价按式~\eqref{eq:4-12}计入。
+
+环境完成本次位置分配后，依据式~\eqref{eq:4-8}计算当前任务完成时刻，并推进至下一可分配任务。为衡量分配对整个应用的影响，定义已分配任务的最晚相对完成时间：
+
+\begin{equation}
+\label{eq:4-27}
+\Phi_{m,0} = 0,\quad\quad\Phi_{m,t} = \max_{i \in \Omega_{m,t}}\left( F_{m,i} - A_{m} \right),\quad t = 1,\ldots,N_{m}
+\end{equation}
+
+以其单步增量构造奖励：
+
+\begin{equation}
+\label{eq:4-28}
+r_{m,t} = - \frac{\Phi_{m,t} - \Phi_{m,t - 1}}{\zeta},\quad\quad\zeta > 0
+\end{equation}
+
+其中，\(\zeta\) 为固定奖励尺度。若新任务未推迟已分配任务的最晚完成时间，本步奖励为零；否则按增加的时间给予惩罚。当折扣因子 \(\gamma = 1\) 时，对完整应用轨迹求和有
+
+\begin{equation}
+\label{eq:4-29}
+\sum_{t = 1}^{N_{m}}r_{m,t} = - \frac{1}{\zeta}\sum_{t = 1}^{N_{m}}\left( \Phi_{m,t} - \Phi_{m,t - 1} \right) = - \frac{T_{m}}{\zeta}
+\end{equation}
+
+由于各阶段时延非负，沿 DAG 递推后，最晚完成时刻可由至少一个出口任务达到，故 \(\Phi_{m,N_{m}} = T_{m}\)。式~\eqref{eq:4-29}给出了无折扣累计奖励与应用完成时间的负比例关系，说明奖励定义与应用级目标一致。
+
+\subsection{任务—服务器匹配评分网络}
+
+\label{sec:4-3-3}
+
+卸载网络采用 Pairwise PD3QN，构造任务—服务器成对表示，并通过共享匹配评分结构评价各执行位置。网络首先构造同维度的任务嵌入与服务器嵌入：
+
+\begin{equation}
+\label{eq:4-30}
+\begin{matrix}
+e_{m,i}^{T} = f_{T}\left( \left\lbrack {\overline{F}}_{m,i}^{pre},{\overline{c}}_{m,i},{\overline{d}}_{m,i}^{\text{in}},e_{m,i}^{cur},e_{m,i}^{suc},\rho_{m,i} \right\rbrack \right), \\
+e_{m,i,s}^{S} = f_{S}\left( \left\lbrack x_{s}^{(k)},p_{m,i,s},\omega_{s,k - 1},x_{s,q_{m,i}}^{(k)} \right\rbrack \right)
+\end{matrix}
+\end{equation}
+
+其中，\(f_{T}\) 与 \(f_{S}\) 均为含两个全连接层的前馈编码器，层间采用层归一化与激活函数，输出维度为 \(d_{h}\)。两类编码器参数彼此独立，同一策略网络内的候选服务器共享 \(f_{S}\)。\(x_{s}^{(k)}\) 为服务器缓存行向量，\(p_{m,i,s}\) 表示是否有直接前驱位于该服务器，\(x_{s,q_{m,i}}^{(k)}\) 标记当前服务是否已缓存。前驱位置与缓存命中信息随当前任务变化。
+
+为结合全部候选服务器的信息，以任务嵌入为查询，对服务器嵌入进行缩放点积注意力汇总\upcite{ref48}。省略应用下标 \(m\)，记可训练投影矩阵为 \(W_{Q}\)、\(W_{K}\)、\(W_{V}\)，则
+
+\begin{equation}
+\label{eq:4-31}
+\begin{gathered}
+\alpha_{i,s} = {softmax}_{s}\left( \frac{\langle W_{Q}e_{i}^{T},W_{K}e_{i,s}^{S}\rangle}{\sqrt{d_{h}}} \right) \\
+o_{i} = \sum_{s = 1}^{S}\alpha_{i,s}W_{V}e_{i,s}^{S}
+\end{gathered}
+\end{equation}
+
+其中，\(\alpha_{i,s}\) 为归一化注意力权重，\(o_{i}\) 为服务器信息汇总向量。将任务嵌入与汇总向量拼接，经全连接层、归一化和激活得到共享表示 \(h_{i} = f_{C}\left( \left\lbrack e_{i}^{T};o_{i} \right\rbrack \right)\)，融合模块将 \(2d_{h}\) 维输入映射至 \(d_{h}\) 维。
+
+网络采用 Dueling 结构\upcite{ref39}，分别估计状态价值与候选服务器优势。价值分支输入 \(h_{i}\)；优势分支将其与服务器嵌入 \(e_{i,s}^{S}\) 相加，经归一化和激活得到联合表示 \(h_{i,s}^{P}\)，再输出该服务器的优势值。动作价值为
+
+\begin{equation}
+\label{eq:4-32}
+Q_{\theta}\left( z_{m,i},s \right) = V_{\theta}\left( h_{i} \right) + A_{\theta}\left( h_{i,s}^{P} \right) - \frac{1}{S}\sum_{s' = 1}^{S}A_{\theta}\left( h_{i,s'}^{P} \right)
+\end{equation}
+
+其中，\(\theta\) 为在线网络参数。将各服务器优势减去均值，再与状态价值相加，得到可供比较的动作价值。评估时选择价值最大的服务器：
+
+\begin{equation}
+\label{eq:4-33}
+s_{m,i}^{\text{*}} = \underset{s \in \{ 1,\ldots,S\}}{argmax}\ Q_{\theta}\left( z_{m,i},s \right)
+\end{equation}
+
+各候选服务器共享编码器与优势评分结构，因此策略能够以相同计算规则比较任务与不同服务器的匹配程度。该结构不为每个服务器单独维护一套特征编码网络；不同入口服务器之间的策略参数仍分别训练和保存。
+
+\subsection{缓存更新、卸载决策与训练流程}
+
+\label{sec:4-3-4}
+
+每个入口服务器分别维护在线网络、目标网络和经验池，由接入该服务器的应用共享。缓存协调按周期执行，任务卸载逐项进行，网络训练按预设计划更新参数。
+
+\textbf{（1）周期缓存协调}
+\nopagebreak[4]
+
+训练期间，缓存配置与历史执行质量权重在周期内固定。到达更新边界时，DCC 根据上一周期统计执行更新判定，输出下一周期的配置和权重；逐任务分配积累的请求计数与执行反馈用于后续周期更新。
+
+\textbf{（2）逐任务卸载}
+
+环境给出当前可分配任务后，按式~\eqref{eq:4-24}构造状态。训练探索兼顾缓存命中与全候选服务器选择：若存在已缓存当前服务的服务器，则以概率 \(\beta = 0.1\) 在其中等概率选择；其余情况下在全部候选服务器上执行 \(\varepsilon - greedy\) 策略。完成任务分配后，记录状态、动作、增量奖励和后继状态，并积累 DCC 所需统计。
+
+\textbf{（3）策略训练}
+
+当前应用的全部真实任务完成分配后，将记录的转移构造为 3-step 样本并存入所属入口服务器的经验池，轨迹末端不足三步时使用剩余步数，同时更新该用户下一应用使用的参考时间尺度。
+
+记 \(n_{t} = \min\left\{ 3,N_{m} - t + 1 \right\}\) 为从分配步 \(t\) 开始聚合的步数。采用无折扣回报，并结合 Double-Q 估计\upcite{ref38}构造目标值：
+
+\begin{equation}
+\label{eq:4-34}
+y_{t} = \sum_{j = 0}^{n_{t} - 1}r_{t + j} + \left( 1 - \delta_{t + n_{t}} \right)Q_{\theta^{\text{-}}}\left( z_{t + n_{t}},s_{t + n_{t}}^{\text{*}} \right)
+\end{equation}
+
+其中，\(z_{t + n_{t}}\) 为累计 \(n_{t}\) 步后的状态，\(\delta_{t + n_{t}}\) 为该状态的终止标记。全部真实任务完成分配时取一，否则取零。对于非终止样本，在线网络选择 \(s_{t + n_{t}}^{*}\)，参数为 \(\theta^{-}\) 的目标网络评价其后续回报；终止样本只保留实际累计奖励。由入口服务器经验池均匀采样 \(N_{B}\) 条样本，最小化 Huber 损失：
+
+\begin{equation}
+\label{eq:4-35}
+\mathcal{L}(\theta) = \frac{1}{N_{B}}\sum_{b = 1}^{N_{B}}{Huber}\left( y_{b} - Q_{\theta}\left( z_{b},s_{b} \right) \right)
+\end{equation}
+
+Huber 损失对较大误差采用线性惩罚。在线网络按预设间隔使用 Adam\upcite{ref49}更新，并以梯度裁剪限制梯度幅度；目标网络按既定计划同步在线参数。完整执行顺序见算法~\ref{alg:4-2}。
+
+冻结评估关闭探索，即令 \(\beta = \varepsilon = 0\)，按式~\eqref{eq:4-33}选择服务器。具体评估协议见第~\ref{sec:4-4-1}~节。
+
+\begin{algorithm}[!t]
+
+\caption{TCOP 双时间尺度训练流程}
+
+\label{alg:4-2}
+
+\wuhao[1.3]
+
+\begin{enumerate}[leftmargin=2em,label=\arabic*.,itemsep=0.2em,topsep=0.3em]
+
+\item 为各入口服务器初始化在线网络、目标网络与经验池，并初始化缓存配置、历史统计、执行质量权重和配置年龄。
+
+\item 依次接收训练 DAG；若到达缓存更新边界，基于上一周期统计运行算法~\ref{alg:4-1} 并启用其输出，随后初始化当前应用轨迹。
+
+\item 由环境给出当前可分配任务，按式~\eqref{eq:4-24}构造状态。
+
+\item 按训练探索规则选择服务器，完成任务分配，计算式~\eqref{eq:4-28}的奖励并获得后继状态。
+
+\item 保存转移及 DCC 所需统计；若仍有未分配任务，返回步骤 3。
+
+\item 应用轨迹结束后构造 3-step 样本，存入所属入口服务器经验池，并更新该用户下一应用使用的参考时间尺度。
+
+\item 待本回合全部用户的 DAG 应用完成后，分别按预设间隔执行目标网络同步和在线网络参数更新；经验池未满足最小采样要求时，跳过在线网络更新。随后进入下一训练回合。
+
+\item 训练结束后保存各入口策略及对应缓存配置，用于冻结评估。
+
+\end{enumerate}
+
+\end{algorithm}
+
+\FloatBarrier
+\subsection{复杂度分析}
+
+\label{sec:4-3-5}
+
+DCC 的计算开销主要来自贪心构造与覆盖修复。设一次加载节省指标的求值开销为 \(C_{J}\)。贪心构造至多添加 \(B\) 个副本，每轮评估至多 \(SQ\) 个候选，计算量上界为 \(O\left( BSQC_{J} \right)\)。覆盖修复每轮至少增加一种需求服务覆盖，至多进行 \(\min\left\{ B,Q \right\}\) 轮，每轮检查至多 \(BQ\) 个替换组合，其上界为 \(O\left( BQ\min\left\{ B,Q \right\} C_{J} \right)\)。按服务组织缓存位置时，一次指标求值的开销为 \(C_{J} = O\left( S(Q + B) \right)\)。
+
+匹配评分网络对当前任务编码一次，并依次编码、汇总和评价 \(S\) 个候选服务器。嵌入维度为 \(d_{h}\) 时，单次前向计算量上界为
+
+\begin{equation}
+\label{eq:4-36}
+O\left( Sd_{h}\left( Q + d_{h} \right) \right)
+\end{equation}
+
+当服务种类数 \(Q\) 与嵌入维度 \(d_{h}\) 固定时，单次卸载推理的计算量随候选服务器数线性增长。训练批量大小及每个决策步的平均更新次数固定时，摊销训练计算量与前向计算同阶；冻结评估仅执行前向推理。缓存协调按周期执行，卸载评分逐任务执行。上述复杂度不包含服务实际加载和通信传输耗时，实验性能将在下一节评价。
+
+\FloatBarrier
+
+\section{TCOP 实验结果与分析}
+
+\label{sec:4-4}
+
+本节在异构缓存约束的 DAG 仿真环境中评价 TCOP，考察应用完成时间及其时延组成，并结合工作流类型、计算与缓存资源规模以及缓存与卸载策略的组合，分析方法的性能和各模块的作用。
+
+\subsection{实验环境及参数设置}
+
+\label{sec:4-4-1}
+
+实验运行于配备 Apple M3 处理器和 16 GB 内存的计算机，软件环境为 Python 3.12.8、PyTorch 2.7.0、NumPy 1.26.4、SciPy 1.15.1 和 SimPy 4.1.2。上述计算机用于运行仿真与训练，仿真中的边缘服务器按各自的计算、通信和缓存参数建模。主环境参照 DAOC 的网络规模与区域设置\upcite{ref32}，在 1 km × 1 km 区域内设置 20 个用户、10 台边缘服务器和 10 种服务。
+
+缓存容量采用异构配置，4 台服务器不设缓存，4 台各设 1 个槽位，2 台各设 2 个槽位，总缓存预算为 8 个槽位。容量值经随机排列后分配给各服务器，其分配独立于服务器位置、计算能力与后台工作量，同一随机种子下各方法使用相同的容量配置。零缓存服务器仍可执行任务，所需服务按第~\ref{sec:4-2}~节的模型从其他边缘服务器或云端加载。
+
+实验采用 Pegasus 和 WorkflowSim 的公开科学工作流构造 CyberShake、Epigenomics、Inspiral、Montage 和 Sipht 五类 DAG 应用\upcite{ref50,ref51}。主环境中，每个应用包含 24～30 个真实任务及其依赖关系，并添加一个零开销虚拟源节点；程序与服务的对应关系在各组实验中保持一致。各独立实验场景中，应用到达时刻统一设为零。应用完成时间按式~\eqref{eq:4-9}计算，不计最终结果回传用户的下行时延。
+
+上述五类工作流中，虚拟源节点到入口任务的边数据量均设为零，非入口任务不另设初始输入，因此所有真实任务的初始输入量均为零。真实任务之间的依赖边保留数据量，并按式~\eqref{eq:4-6}计入依赖数据传输时延。
+
+服务器后台工作量、CPU 频率、服务镜像大小、通信参数以及任务间依赖数据量和计算量上限参考 DAOC 及其公开实现\upcite{ref32}。其中，后台工作量和 CPU 频率采用离散均匀抽样，服务镜像大小采用连续均匀抽样，云端单位服务获取时间等概率取值。主环境参数见表~\ref{tab:4-2}。
+
+\begin{table}[htbp]
+\centering
+\caption{网络与仿真参数}
+\label{tab:4-2}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.56\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.44\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{参数} & \textbf{取值或范围} \\
+\midrule
+用户数 & 20 \\
+边缘服务器数 & 10 \\
+服务种类数 & 10 \\
+仿真区域 & 1 km × 1 km \\
+服务器间数据率 & 约 31.5–40 Gbit/s \\
+云端单位服务获取时间 & 0.5 或 1.0 ns/bit \\
+服务器后台工作量 & 0.2–99.8 Mcycles \\
+服务器 CPU 频率 & 0.2–29.8 Gcycles/s \\
+服务镜像大小 & [10, 1000) Mbit \\
+任务初始输入量 & 0 bit \\
+任务间依赖数据量上限 & 1.5 Mbit \\
+任务计算量 & 10–200 Mcycles \\
+无线带宽 & 15 kHz \\
+各服务器缓存槽位数 & [0, 0, 0, 0, 1, 1, 1, 1, 2, 2] \\
+总缓存槽位数 & 8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+各学习方法均从随机初始化开始训练，并统一训练 26,000 回合。超参数在开发随机种子上调优后固定，TCOP 的主要超参数见表~\ref{tab:4-3}。训练阶段，DCC 每 5 个应用周期执行一次缓存更新判定，仅在候选配置满足第~\ref{sec:4-3-1}~节的接受条件时更换配置。每个训练回合包含全部用户 DAG 应用的完整调度与执行过程。每完成 5 个训练回合，TCOP 的各入口服务器在经验池至少包含 64 条经验时，采样一个批次并执行一次在线网络参数更新。目标网络每 20 个训练回合同步一次对应在线网络参数。
+
+\begin{table}[htbp]
+\centering
+\caption{TCOP 主要超参数}
+\label{tab:4-3}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.56\linewidth-2\tabcolsep\relax}>{\centering\arraybackslash}p{\dimexpr 0.44\linewidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{超参数} & \textbf{取值} \\
+\midrule
+状态维数（主环境） & 144 \\
+嵌入维数 & 64 \\
+折扣因子 & 1.0 \\
+学习率 & \(5 \times 10^{- 4}\)（固定） \\
+优化器 & Adam \\
+批大小 & 64 \\
+经验池容量 & 10,000 \\
+开始学习所需最小经验数 & 64 条 \\
+梯度更新间隔 & 5 个训练回合 \\
+目标网络同步间隔 & 20 个训练回合 \\
+多步回报步数 & 3 \\
+最小探索率 & 0.01 \\
+DCC 缓存更新判定间隔 & 5 个应用周期 \\
+训练轮数 & 26,000 回合 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+训练结束后，各方法统一采用第 26,000 回合的最终模型及其对应的服务缓存配置进行冻结评估，不依据冻结评估结果选择模型检查点。配对冻结评估时关闭探索与参数更新，缓存配置不再调整，网络参数与训练结束时的参考尺度保持固定。训练过程中的性能变化与冻结评估结果分别报告。
+
+除另有说明外，冻结评估实验在 10 个随机种子下独立重复，第~\ref{sec:4-4-6}~节的计算与缓存资源共同扩展实验使用 3 个随机种子。主环境比较中，每个种子包含 100 个配对测试场景，五类工作流各 20 个场景。每个场景中，20 个用户各提交一个该类型的 DAG 应用。首先计算各场景内应用完成时间的均值和第 95 百分位数（P95），再对同一种子下的 100 个场景取平均，最后计算跨种子均值及 95\% Student-t 置信区间。各方法使用相同的任务实例与系统配置。冻结评估图中的柱高或折线标记表示跨种子均值，误差线表示以随机种子为统计单位的 95\% Student-t 置信区间，散点表示各随机种子的结果；不能仅凭置信区间是否重叠判断方法间差异的显著性。第~\ref{sec:4-4-3}~节的训练过程实验采用 3 次独立训练，其统计方式在该节说明。
+
+\FloatBarrier
+
+\subsection{对比算法}
+
+\label{sec:4-4-2}
+
+在相同仿真环境下，将 TCOP 与八种方法进行比较，涵盖启发式卸载、学习型卸载及不同缓存组合。各方法采用第~\ref{sec:4-4-1}~节的配对测试场景，学习型方法的训练轮数与冻结评估方式保持一致。
+
+学习型方法分别搭配 DAOC-Cache 或 DCC。DAOC-Cache 由各服务器依据本地服务需求与加载代价独立更新缓存\upcite{ref32}；DCC 则通过中央协调确定跨服务器的服务缓存配置。各对比方法如下。
+
+（1）Random：采用独立流行度缓存，随机选择任务的执行服务器。
+
+（2）Nearest：采用与 Random 相同的缓存机制，选择距入口最近的服务器执行任务。
+
+（3）SA-Nearest：结合距离与服务缓存信息，优先选择已缓存所需服务的最近服务器。
+
+（4）DQN-DAOC-Cache：采用基础 DQN\upcite{ref37} 作为卸载器，并搭配 DAOC-Cache 进行服务缓存更新。
+
+（5）DAOC\upcite{ref32}：采用分布式 DQN 卸载算法，并搭配 DAOC-Cache。
+
+（6）DAOC + DCC：保留 DAOC 的分布式 DQN 卸载器，将缓存机制替换为 DCC，用于考察该卸载器下缓存协调的作用。
+
+（7）SAC + DAOC-Cache：使用离散动作版本的软演员—评论家算法（SAC）\upcite{ref36} 作为卸载器，并搭配 DAOC-Cache。
+
+（8）SAC + DCC：将离散 SAC 卸载器与 DCC 组合，用于与 TCOP 比较同一缓存协调机制下的不同卸载策略。
+
+实现中，DAOC 使用两个隐藏层，每层 64 个神经元，激活函数为 tanh；动作引导系数初值为 0.9，下限为 0.1，衰减系数为 0.995，最小探索率为 0.01\upcite{ref32}。离散 SAC 采用 3-step 回报，初始熵系数为 0.02，目标熵为 \(0.98\ln\left| \mathcal{A} \right|\)，软更新系数为 0.005，其中 \(\left| \mathcal{A} \right|\) 为动作数。
+
+除总体性能比较外，第~\ref{sec:4-4-8}~节进一步将不同缓存机制与卸载器交叉组合，比较不同搭配下的调度性能。
+
+\subsection{训练收敛性分析}
+
+\label{sec:4-4-3}
+
+为考察各学习型方法的训练收敛特征，本文以训练过程中平均应用完成时间的变化作为评价依据。各方法分别在 3 个随机种子下从随机初始化开始独立训练，每次训练均进行 26,000 个回合，并按照各自的训练规则更新网络参数。每回合包含全部用户 DAG 应用的完整调度与执行，以各应用完成时间的均值作为该回合的性能指标。对每次训练记录采用 100 回合向后滑动平均，再对相同回合处的 3 次训练结果取均值。图~\ref{fig:4-2} 展示上述统计结果，启发式方法的运行结果作为性能参照。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-2.pdf}
+\caption{学习型方法的训练收敛曲线}
+\label{fig:4-2}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：学习型方法的曲线表示 3 次独立训练结果经 100 回合向后滑动平均后的跨运行均值；启发式方法作为性能参照。\par}
+\end{figure}
+
+如图~\ref{fig:4-2}~所示，TCOP 的平均应用完成时间在训练前期明显下降，随后改善幅度逐渐减小，呈现出逐步趋稳的收敛趋势。第 500、5,000 和 10,500 回合处的平滑均值分别为 0.3518 s、0.2761 s 和 0.2703 s，表明其主要性能改善集中在训练前期。
+
+第 10,500 回合处，SAC + DCC 的对应值为 0.3002 s，TCOP 相较于该方法降低约 9.9\%。在相同缓存协调机制下，TCOP 在这一训练阶段取得了较低的平均应用完成时间。
+
+上述曲线反映策略在训练过程中的性能变化；后续总体性能按第~\ref{sec:4-4-1}~节的冻结评估协议报告。
+
+\subsection{总体性能分析}
+
+\label{sec:4-4-4}
+
+图~\ref{fig:4-3} 展示主环境下各方法的平均应用完成时间与平均场景 P95，局部图放大了 TCOP 与 SAC + DCC 的结果。测试场景及统计口径与第~\ref{sec:4-4-1}~节一致。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-3.pdf}
+\caption{主环境下不同方法的平均应用完成时间与平均场景 P95}
+\label{fig:4-3}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：误差线表示以随机种子为统计单位的 95\% Student-t 置信区间，散点表示各随机种子的结果。\par}
+\end{figure}
+
+TCOP 的平均应用完成时间为 0.2668 s，较对照方法中均值最低的 SAC + DCC（0.3001 s）降低 11.09\%，较 DAOC（0.7736 s）降低 65.51\%。在所用 10 个随机种子下，TCOP 的均值均低于这两种方法。TCOP 的平均场景 P95 为 0.4336 s，为本组比较中的最低观测值。
+
+三种启发式方法的平均完成时间为 1.5859–1.8290 s，均高于本组学习型方法。其中，Nearest 为 1.5859 s，低于 Random；SA-Nearest 为 1.6462 s，高于 Nearest。这表明，在本实验条件下，服务器距离或缓存命中情况不足以单独作为卸载位置的选择依据。
+
+采用 DAOC-Cache 时，DQN-DAOC-Cache 与 SAC + DAOC-Cache 的平均完成时间均约为 1.13 s，DAOC 为 0.7736 s。将缓存机制替换为 DCC 后，DAOC 与离散 SAC 的均值分别降至 0.3773 s 和 0.3001 s，两种卸载器均从缓存协调中受益。在同样采用 DCC 的条件下，TCOP 的平均完成时间进一步降低。第~\ref{sec:4-4-7}~节和第~\ref{sec:4-4-8}~节分别通过时延分解与交叉组合比较分析这些差异。
+
+\subsection{不同工作流类型下的性能分析}
+
+\label{sec:4-4-5}
+
+本节分别采用 CyberShake、Epigenomics、Inspiral、Montage 和 Sipht 五类工作流，比较各方法的平均 DAG 应用完成时间，结果如图~\ref{fig:4-4} 所示。各方法在每类工作流下使用相同配置，统计口径与第~\ref{sec:4-4-1}~节一致。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-4.pdf}
+\caption{不同工作流类型下各方法的平均应用完成时间}
+\label{fig:4-4}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：折线标记表示跨种子均值，误差线表示以随机种子为统计单位的 95\% Student-t 置信区间。\par}
+\end{figure}
+
+TCOP 在五类工作流下均取得最低的平均应用完成时间，较 SAC + DCC 降低 0.89\%–22.34\%，较 DAOC 降低 57.86\%–71.90\%。因此，在本组工作流比较中，TCOP 的平均性能优势并不局限于某一类工作流。
+
+不同工作流下的改善幅度存在差异。相对 SAC + DCC，TCOP 在 CyberShake 和 Inspiral 上的平均完成时间分别降低 22.34\% 和 20.92\%，而在 Epigenomics 上仅降低 0.89\%，两种方法的均值较为接近。
+
+上述比较反映不同工作流整体条件下的性能差异。下一节进一步改变服务器数量与总缓存槽位，考察计算与缓存资源共同扩展时的调度表现。
+
+\subsection{计算与缓存资源共同扩展分析}
+
+\label{sec:4-4-6}
+
+本节将边缘服务器数量依次设为 5、10、15 和 20 台，总缓存槽位数同步设为 4、8、12 和 16，比较计算与缓存资源共同扩展时的平均 DAG 应用完成时间。实验采用 3 个随机种子独立重复，结果如图~\ref{fig:4-5} 所示，以下作描述性比较。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-5.pdf}
+\caption{计算与缓存资源共同扩展时的平均应用完成时间}
+\label{fig:4-5}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：横轴括号内标注总缓存槽位数；折线标记表示跨种子均值，误差线表示以随机种子为统计单位的 95\% Student-t 置信区间。\par}
+\end{figure}
+
+随着服务器数量由 5 台增至 20 台、总缓存槽位由 4 个增至 16 个，TCOP 的平均应用完成时间由 1.0549 s 降至 0.1809 s。由 15 台扩展至 20 台时，其平均完成时间进一步下降的幅度减小。
+
+相对 SAC + DCC，TCOP 在 5 台服务器、4 个缓存槽位时的均值高 0.33\%，未表现出均值优势；在 10、15 和 20 台服务器时，均值分别降低 5.92\%、16.76\% 和 21.25\%。在本组比较中，资源较多时 TCOP 的相对均值优势更大。
+
+该实验同时改变计算资源规模与缓存预算，所观察到的变化反映二者共同扩展的效果，不能单独归因于服务器数量或缓存容量。结合上一节的工作流比较，TCOP 的性能改善幅度具有配置依赖性。下一节从缓存效果与时延组成分析调度性能的来源。
+
+\subsection{缓存效果与时延分解分析}
+
+\label{sec:4-4-7}
+
+本节在第~\ref{sec:4-4-1}~节的主环境下，结合服务缓存指标与关键路径时延分量分析应用完成时间的变化。实验采用 10 个随机种子独立重复，统计口径与总体性能比较一致。
+
+服务覆盖率是集群中至少具有一个缓存副本的服务种类数占全部服务种类数的比例；缓存命中率是任务直接使用执行服务器本地服务副本的请求比例；远程服务加载率是需要从其他边缘服务器或云端获取服务的请求比例。后两者在该口径下互为补量，结果如图~\ref{fig:4-6} 所示。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-6.pdf}
+\caption{不同方法的服务覆盖与缓存利用}
+\label{fig:4-6}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：柱高为跨种子均值，误差线为以随机种子为统计单位的 95\% Student-t 置信区间；图中数值标签经过四舍五入。\par}
+\end{figure}
+
+将 DAOC-Cache 替换为 DCC 后，DAOC 与离散 SAC 的服务覆盖率分别由 56\% 和 46\% 提高至 80\%，达到主环境 8 个槽位对 10 种服务的覆盖上限。跨服务器协调减少了重复副本，使有限槽位能够容纳更多服务种类。
+
+相同覆盖率下，不同卸载器的缓存命中率仍有差异。TCOP 的命中率为 58.89\%，高于 DAOC + DCC 的 30.62\% 和 SAC + DCC 的 42.12\%，对应远程服务加载率为 41.11\%。因此，扩大服务覆盖与提高本地副本利用是两个相关但不同的环节，任务执行位置仍需结合已有副本布局确定。
+
+图~\ref{fig:4-7} 按关键路径比较应用完成时间及主要时延分量。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\linewidth,height=0.65\textheight,keepaspectratio]{figures/fig4-7.pdf}
+\caption{不同方法的应用完成时间与主要关键路径时延分量}
+\label{fig:4-7}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：（a）单位为 s，（b）单位为 ms；后台等待仅计外生工作量。本组工作流的初始输入量设为零，故初始输入传输为 0 ms；依赖数据传输为 0.168–0.257 ms。误差线含义同图~\ref{fig:4-6}。\par}
+\end{figure}
+
+将 DAOC-Cache 替换为 DCC 后，DAOC 与离散 SAC 的服务加载时延分别由 0.7012 s 降至 0.3083 s、由 1.0424 s 降至 0.2364 s，对应的平均应用完成时间分别降低 51.23\% 和 73.58\%。不同卸载器下均观察到加载开销下降，与 DCC 利用跨服务器副本信息协调缓存位置的设计一致。
+
+TCOP 的服务加载时延进一步降至 0.2014 s，较 SAC + DCC 减少 35.0 ms，但后台等待时延增加约 1.8 ms。两者的任务处理时延基本相当，最终 TCOP 的平均应用完成时间降低 11.09\%。因此，本组性能改善主要来自服务获取，并非各时延分量同时下降。
+
+\subsection{缓存策略与卸载策略的组合消融分析}
+
+\label{sec:4-4-8}
+
+为比较缓存机制与卸载器组合下的调度效果，本节将 DAOC 卸载器、平坦 DDQN（Flat DDQN）、离散 SAC 和 Pairwise PD3QN 分别与 DAOC-Cache、DCC 组合，形成八组方法。其中，TCOP 对应 DCC 与 Pairwise PD3QN 的完整组合；Flat DDQN 用于比较平坦输出与匹配评分策略的差异，不同于总体比较中的基础 DQN。实验在主环境下采用 10 个随机种子独立重复，结果如图~\ref{fig:4-8} 所示。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=1.0\linewidth,height=0.72\textheight,keepaspectratio]{figures/fig4-8.pdf}
+\caption{不同缓存机制与卸载策略组合下的平均应用完成时间}
+\label{fig:4-8}
+\par\smallskip
+{\wuhao[1.25]\noindent 注：柱高为跨种子均值，误差线为以随机种子为统计单位的 95\% Student-t 置信区间；图中数值标签经过四舍五入。\par}
+\end{figure}
+
+在卸载器类型相同的条件下，将 DAOC-Cache 替换为 DCC 后，四种卸载器的平均应用完成时间均下降，降幅为 51.23\%–73.58\%。DCC 在与不同卸载器组合时均获得较低的完成时间均值，其效果并不限于与 Pairwise PD3QN 搭配。
+
+在 DAOC-Cache 和 DCC 两种缓存机制下，Pairwise PD3QN 对应组合的平均应用完成时间分别比 Flat DDQN 对应组合降低 29.01\% 和 25.46\%。
+
+各组合使用各自最终模型及对应缓存布局进行冻结评估，比较的是缓存机制与卸载器的整体组合性能，尚未分离任务—服务器匹配评分结构的独立增益。TCOP 在本组八种组合中取得最低平均应用完成时间。
+
+\FloatBarrier
+
+\section{本章小结}
+
+\label{sec:4-5}
+
+本章面向计算能力与缓存容量异构的边缘系统，提出双时间尺度的服务协调与 DAG 任务卸载方法 TCOP。该方法协调低频服务缓存更新与逐任务执行位置选择，以降低具有服务需求和任务依赖的应用的平均完成时间。
+
+仿真实验表明，在主环境下，TCOP 的平均应用完成时间为 0.2668 s，较 SAC + DCC 和 DAOC 分别降低 11.09\% 和 65.51\%。缓存指标与关键路径时延分解结果表明，性能改善主要体现在服务加载开销减少，并伴随服务覆盖扩大和本地副本利用提高。组合实验表明，不同缓存机制与卸载器的搭配会影响整体性能。不同工作流与资源配置下的改善幅度存在差异，在最小资源配置下，TCOP 未优于 SAC + DCC。
+
+本章采用给定缓存容量与外生后台工作量，尚未显式刻画并发用户任务之间的排队竞争，真实服务迁移及边缘系统中的运行效果仍需验证。
+
+\FloatBarrier

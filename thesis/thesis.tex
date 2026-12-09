@@ -1,0 +1,28 @@
+% !TeX program = xelatex
+% !TeX encoding = UTF-8
+% Overleaf: Main document = thesis.tex; Compiler = XeLaTeX.
+\RequirePackage{fix-cm}
+\documentclass[master,ttf,twoside]{scnuthesis}
+\usepackage{myscnu}
+% Preserve two-sided margins and running heads without inserted blank pages.
+\makeatletter
+\@openrightfalse
+\makeatother
+\input{data/info}
+\hypersetup{unicode=true,hidelinks,pdftitle={面向异构边缘环境的低时延任务调度方法研究}}
+\begin{document}
+% 仅编入已完成稿；封面、致谢及声明待完成后加入。
+\frontmatter
+\input{data/abstract}
+\tableofcontents
+\listoftables
+\listoffigures
+\mainmatter
+\input{data/chap01}
+\input{data/chap02}
+\input{data/chap03}
+\input{data/chap04}
+\input{data/chap05}
+\cleardoublepagemp
+\input{ref/references}
+\end{document}

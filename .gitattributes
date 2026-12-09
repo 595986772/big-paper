@@ -1,0 +1,7 @@
+# Preserve the original bytes of thesis sources and experiment records on checkout.
+* -text
+*.pdf binary
+*.docx binary
+*.zip binary
+*.png binary
+*.jpg binary
